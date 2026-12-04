@@ -1,0 +1,24 @@
+from __future__ import annotations
+
+import os
+import unittest
+from unittest.mock import patch
+
+from gpu_lease.config import _validate_bind_host
+
+
+class BindHostTests(unittest.TestCase):
+    def test_any_bind_requires_explicit_opt_in(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            with self.assertRaises(ValueError):
+                _validate_bind_host("0.0.0.0")
+        with patch.dict(os.environ, {"GPU_LEASE_ALLOW_ANY_BIND": "1"}):
+            _validate_bind_host("0.0.0.0")
+
+    def test_tailscale_and_loopback_are_allowed(self) -> None:
+        _validate_bind_host("127.0.0.1")
+        _validate_bind_host("100.102.239.105")
+
+
+if __name__ == "__main__":
+    unittest.main()
