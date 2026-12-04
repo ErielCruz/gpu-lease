@@ -1,0 +1,1221 @@
+"""Launch, provision, reconcile, and fail-closed shutdown orchestration."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from gpu_lease.config import Settings
+from gpu_lease.models import (
+    LaunchCandidate,
+    LaunchRequest,
+    ProvisionContext,
+    SessionContext,
+    Workload,
+)
+from gpu_lease.planner import PlannerResult, build_offers
+from gpu_lease.providers.base import (
+    LaunchSpec,
+    ProviderError,
+    ProviderErrorKind,
+    ProviderPod,
+    normalize_gpu_model,
+    provider_gpu_id,
+)
+from gpu_lease.ssh import SSHTransport, ensure_host_key
+from gpu_lease.store import CommandClaim, IntentConflict, Store
+
+_logger = logging.getLogger(__name__)
+
+TransportFactory = Callable[[str, Mapping[str, Any], Any], Any]
+
+
+class KernelError(RuntimeError):
+    pass
+
+
+class NoCapacity(KernelError):
+    pass
+
+
+class Kernel:
+    def __init__(
+        self,
+        *,
+        store: Store,
+        settings: Settings,
+        providers: Mapping[str, Any],
+        workloads: Mapping[str, Workload],
+        transport_factory: TransportFactory | None = None,
+        worker_id: str | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.store = store
+        self.settings = settings
+        self.providers = dict(providers)
+        self.workloads = dict(workloads)
+        self.worker_id = worker_id or f"gpu-lease:{uuid.uuid4().hex[:8]}"
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.transport_factory = transport_factory or self._default_transport
+
+    # --------------------------------------------------------------- public
+
+    def offers(self, request: LaunchRequest) -> PlannerResult:
+        workload = self._workload(request.workload)
+        return build_offers(
+            connectors=self.providers,
+            provider_settings=self.settings.providers,
+            workload=workload,
+            gpu=request.gpu,
+            providers=request.providers,
+            volume_gb=request.volume_gb,
+        )
+
+    def launch(self, request: LaunchRequest):
+        existing = self.store.get_launch_intent(request.intent_id)
+        if existing is not None:
+            payload = self.store.get_launch_payload(request.intent_id) or {}
+            expected = {
+                "workload": request.workload,
+                "purpose": request.purpose,
+                "ttl_seconds": request.ttl_minutes * 60,
+            }
+            for key, value in expected.items():
+                if payload.get(key) != value:
+                    raise IntentConflict(
+                        "launch intent was reused with different data"
+                    )
+            if (
+                request.volume_gb is not None
+                and payload.get("volume_gb") != request.volume_gb
+            ):
+                raise IntentConflict("launch intent was reused with different data")
+            stored_request = payload.get("request")
+            if isinstance(stored_request, dict):
+                if stored_request.get("gpu") != request.gpu:
+                    raise IntentConflict("launch intent was reused with different data")
+                if tuple(stored_request.get("providers") or ()) != tuple(request.providers):
+                    raise IntentConflict("launch intent was reused with different data")
+            return existing
+        hyperstack = self.settings.providers.get("hyperstack")
+        if hyperstack is not None and "hyperstack" in self.providers:
+            raw_cidr = (hyperstack.ssh_cidr or "").strip()
+            try:
+                network = ipaddress.ip_network(raw_cidr, strict=False)
+            except ValueError as exc:
+                raise KernelError(
+                    "GPU_LEASE_HYPERSTACK_SSH_CIDR must be a valid IPv4 CIDR"
+                ) from exc
+            if network.version != 4 or network.prefixlen < 24:
+                raise KernelError(
+                    "GPU_LEASE_HYPERSTACK_SSH_CIDR must be an IPv4 /24 or narrower operator CIDR"
+                )
+        workload = self._workload(request.workload)
+        result = build_offers(
+            connectors=self.providers,
+            provider_settings=self.settings.providers,
+            workload=workload,
+            gpu=request.gpu,
+            providers=request.providers,
+            volume_gb=request.volume_gb,
+        )
+        if not result.offers:
+            detail = "; ".join(result.errors) or "no permitted GPU is available"
+            raise NoCapacity(detail)
+        candidates = [offer.candidate for offer in result.offers]
+        volume = candidates[0].storage_size_gb
+        return self.store.reserve_launch(
+            workload=request.workload,
+            purpose=request.purpose,
+            intent_id=request.intent_id,
+            candidates=candidates,
+            ttl_seconds=request.ttl_minutes * 60,
+            volume_gb=volume,
+            request_meta={"gpu": request.gpu, "providers": list(request.providers)},
+            now=self._now(),
+        )
+
+    def run_once(self) -> bool:
+        progressed = False
+        for shutdown_id in self.store.expire_ttl(now=self._now()):
+            self.store.add_event(
+                session_id=None,
+                kind="ttl_shutdown_requested",
+                detail=f"shutdown {shutdown_id}",
+                now=self._now(),
+            )
+            progressed = True
+
+        for shutdown in self.store.list_workable_shutdowns(limit=100):
+            self._run_shutdown(shutdown["id"])
+            progressed = True
+
+        claim = self.store.claim_command(
+            self.worker_id, lease_seconds=3600, now=self._now()
+        )
+        if claim is not None:
+            if claim.kind == "launch":
+                self._process_launch(claim)
+            elif claim.kind == "provision":
+                self._process_provision(claim)
+            else:
+                self.store.finish_command(
+                    claim.command_id,
+                    claim.claim_token,
+                    outcome="failed",
+                    error=f"unsupported command kind: {claim.kind}",
+                    now=self._now(),
+                )
+            progressed = True
+        return progressed
+
+    def status(self, session_id: str) -> dict[str, Any]:
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise KernelError("session does not exist")
+        shutdown = self.store.get_shutdown_for_session(session_id)
+        return {
+            "session": _public_session(session),
+            "shutdown": _public_shutdown(shutdown) if shutdown else None,
+            "events": self.store.list_events(session_id=session_id, limit=50),
+        }
+
+    def reconcile(self, session_id: str) -> dict[str, Any]:
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise KernelError("session does not exist")
+        if session["state"] != "create_uncertain":
+            raise KernelError("session is not awaiting reconciliation")
+        command = self.store.get_latest_command(session_id, "launch")
+        if command is None or command["state"] != "reconciliation_required":
+            raise KernelError("launch command is not awaiting reconciliation")
+        self.store.requeue_reconciliation(command["id"], next_at=self._now(), now=self._now())
+        return {"state": "queued"}
+
+    def mark_safe(self, session_id: str, note: str) -> bool:
+        return self.store.mark_safe_to_delete(session_id, note, now=self._now())
+
+    def request_shutdown(
+        self,
+        session_id: str,
+        *,
+        reason: str,
+        force: bool,
+        forced_by: str | None,
+    ) -> str:
+        return self.store.request_shutdown(
+            session_id,
+            reason=reason,
+            force=force,
+            forced_by=forced_by,
+            now=self._now(),
+        )
+
+    def shutdown_status(self, session_id: str) -> dict[str, Any] | None:
+        shutdown = self.store.get_shutdown_for_session(session_id)
+        return _public_shutdown(shutdown) if shutdown else None
+
+    def abandon(self, session_id: str) -> None:
+        self.store.abandon_session(session_id, now=self._now())
+
+    def cancel_shutdown(self, session_id: str, *, reason: str = "owner_cancel") -> None:
+        shutdown = self.store.get_shutdown_for_session(session_id)
+        if shutdown is None:
+            raise KernelError("shutdown does not exist")
+        self.store.cancel_shutdown(shutdown["id"], detail=reason, now=self._now())
+        session = self.store.get_session(session_id)
+        if session is not None and session["state"] == "starting":
+            self.store.enqueue_command(
+                session_id=session_id, kind="provision", payload={}, now=self._now()
+            )
+
+    def resolve_cleanup(
+        self,
+        session_id: str,
+        *,
+        release: bool,
+        force: bool,
+        note: str,
+    ) -> None:
+        shutdown = self.store.get_shutdown_for_session(session_id)
+        if shutdown is None or shutdown["state"] != "cleanup_uncertain":
+            raise KernelError("shutdown is not cleanup_uncertain")
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise KernelError("session does not exist")
+        provider = self.providers.get(session["provider_kind"])
+        if provider is None:
+            raise KernelError("provider is not configured")
+        if release:
+            if not shutdown.get("inventory_complete"):
+                raise KernelError(
+                    "storage inventory is incomplete; complete the inventory before release"
+                )
+            remote_id = session.get("remote_id")
+            if remote_id:
+                try:
+                    pod = provider.inspect(remote_id)
+                except Exception as exc:  # noqa: BLE001
+                    raise KernelError(
+                        f"could not confirm absence: {type(exc).__name__}"
+                    ) from exc
+                if pod is not None and pod.state not in {"terminated", "deleted"}:
+                    raise KernelError("remote resource still exists; absence is not confirmed")
+            for resource in self.store.get_inventory(shutdown["id"]):
+                if resource["deletion_state"] == "deleted":
+                    continue
+                if resource["deleted_with_pod"]:
+                    self.store.set_storage_state(
+                        shutdown["id"],
+                        resource["storage_id"],
+                        state="deleted",
+                        evidence="operator confirmed VM absence",
+                        now=self._now(),
+                    )
+                    continue
+                if resource["shared"]:
+                    raise KernelError("shared storage requires manual cleanup")
+                if not force:
+                    raise KernelError(
+                        "independent storage remains; retry with force after manual cleanup"
+                    )
+                try:
+                    deletion = provider.delete_storage(resource["storage_id"])
+                except Exception as exc:  # noqa: BLE001
+                    raise KernelError(
+                        f"storage deletion failed: {type(exc).__name__}"
+                    ) from exc
+                if not deletion.absence_confirmed:
+                    raise KernelError("storage deletion was not confirmed absent")
+                self.store.set_storage_state(
+                    shutdown["id"],
+                    resource["storage_id"],
+                    state="deleted",
+                    evidence=deletion.evidence,
+                    now=self._now(),
+                )
+        self.store.resolve_cleanup(
+            shutdown["id"], release=release, detail=note, now=self._now()
+        )
+
+    def retry_provision(self, session_id: str) -> None:
+        if not self.store.reset_session_to_starting(session_id, now=self._now()):
+            raise KernelError("session is not retryable for provisioning")
+        self.store.enqueue_command(
+            session_id=session_id, kind="provision", payload={}, now=self._now()
+        )
+
+    def resolve_create(
+        self,
+        session_id: str,
+        *,
+        release: bool,
+        provider_id: str | None,
+        note: str,
+    ) -> dict[str, Any]:
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise KernelError("session does not exist")
+        if session["state"] not in {"needs_attention", "create_uncertain"} or session.get("remote_id"):
+            raise KernelError("session is not an unbound unresolved session")
+        command = self.store.get_latest_command(session_id, "launch")
+        if command is None:
+            raise KernelError("launch command is missing")
+        payload = json.loads(command["payload"])
+        attempt = payload.get("attempt")
+        if not isinstance(attempt, dict):
+            raise KernelError("launch attempt is missing")
+        candidate = LaunchCandidate.from_dict(attempt)
+        provider = self.providers.get(candidate.provider_kind)
+        if provider is None:
+            raise KernelError("provider is not configured")
+        spec = self._spec(session, candidate, command.get("intent_id"))
+        match = self._find_marker(provider, spec)
+        pods = [] if match is None else (match if isinstance(match, list) else [match])
+        if release:
+            if pods:
+                raise KernelError("provider resource still matches the launch marker")
+            attempted_at = payload.get("create_attempted_at") or command.get("created_at")
+            if isinstance(attempted_at, str):
+                elapsed = _seconds_between(attempted_at, self._now())
+                if elapsed < 300:
+                    raise KernelError(
+                        "create attempt is still inside the 5-minute absence grace window"
+                    )
+            self.store.release_orphan_launch(session_id, note=note, now=self._now())
+            return {"state": "released"}
+        if provider_id:
+            selected = next((pod for pod in pods if pod.provider_id == provider_id), None)
+            if selected is None:
+                raise KernelError("provider resource is not in the marker set")
+            pods = [selected]
+        if len(pods) != 1:
+            raise KernelError("select exactly one provider resource")
+        pod = pods[0]
+        self.store.bind_session(
+            session_id,
+            remote_id=pod.provider_id,
+            hourly_rate=pod.hourly_rate,
+            currency=pod.currency,
+            storage_size_gb=pod.volume_gb or spec.volume_gb,
+            state="needs_attention" if not self._matches_launch(pod, spec, candidate.provider_kind) else "starting",
+            now=self._now(),
+        )
+        if self._matches_launch(pod, spec, candidate.provider_kind):
+            self.store.enqueue_command(session_id=session_id, kind="provision", payload={}, now=self._now())
+        return {"state": "bound", "provider_id": pod.provider_id}
+
+    # --------------------------------------------------------------- launch
+
+    def _process_launch(self, claim: CommandClaim) -> None:
+        session = self.store.get_session(claim.session_id)
+        if session is None:
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="failed",
+                error="session disappeared",
+                now=self._now(),
+            )
+            return
+
+        payload = dict(claim.payload)
+        if (
+            claim.state == "reconciliation_required"
+            or payload.get("create_attempted")
+            or payload.get("reconcile")
+        ):
+            self._reconcile_claim(claim, session, payload)
+            return
+
+        candidates = [
+            LaunchCandidate.from_dict(item)
+            for item in payload.get("candidates", [])
+            if isinstance(item, dict)
+        ]
+        if not candidates:
+            self._fail_launch(claim, "launch command has no candidates")
+            return
+
+        errors: list[str] = []
+        for candidate in candidates:
+            provider = self.providers.get(candidate.provider_kind)
+            if provider is None:
+                errors.append(f"{candidate.provider_kind}: not configured")
+                continue
+            try:
+                self.store.rebind_session_provider(
+                    claim.session_id,
+                    provider_kind=candidate.provider_kind,
+                    account_ref=candidate.account_ref,
+                    storage_size_gb=candidate.storage_size_gb,
+                    now=self._now(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._fail_launch(claim, f"provider rebind failed: {exc}")
+                return
+
+            spec = self._spec(session, candidate, claim.intent_id)
+            payload["attempt"] = candidate.to_dict()
+            payload["create_attempted"] = True
+            payload["create_attempted_at"] = self._now()
+            payload["reconcile_deadline"] = _after(self._now(), 900)
+            self.store.update_command_payload(
+                claim.command_id, claim.claim_token, payload, now=self._now()
+            )
+            try:
+                pod = provider.create(
+                    spec,
+                    idempotency_key=claim.intent_id or claim.session_id,
+                )
+            except ProviderError as exc:
+                if exc.outcome_uncertain:
+                    self.store.mark_create_uncertain(
+                        claim.session_id, reason=str(exc), now=self._now()
+                    )
+                    self.store.finish_command(
+                        claim.command_id,
+                        claim.claim_token,
+                        outcome="reconciliation_required",
+                        error=f"create outcome uncertain: {exc}",
+                        next_at=_after(self._now(), 30),
+                        now=self._now(),
+                    )
+                    self.store.add_event(
+                        session_id=claim.session_id,
+                        kind="create_uncertain",
+                        detail=str(exc),
+                        now=self._now(),
+                    )
+                    return
+                errors.append(f"{candidate.provider_kind}/{candidate.gpu_model}: {exc}")
+                if exc.kind in {
+                    ProviderErrorKind.AUTHENTICATION,
+                    ProviderErrorKind.AUTHORIZATION,
+                    ProviderErrorKind.BILLING,
+                    ProviderErrorKind.INVALID_REQUEST,
+                }:
+                    # A bad credential or request will not improve on another
+                    # candidate from the same provider. Continue to the next
+                    # provider, but do not retry this one.
+                    continue
+                continue
+
+            if not self._matches_launch(pod, spec, candidate.provider_kind):
+                self.store.bind_session(
+                    claim.session_id,
+                    remote_id=pod.provider_id,
+                    hourly_rate=pod.hourly_rate,
+                    currency=pod.currency,
+                    storage_size_gb=spec.volume_gb,
+                    state="needs_attention",
+                    now=self._now(),
+                )
+                self.store.finish_command(
+                    claim.command_id,
+                    claim.claim_token,
+                    outcome="failed",
+                    error="provider resource did not match the requested launch",
+                    now=self._now(),
+                )
+                return
+
+            self._bind_and_provision(
+                session,
+                pod,
+                candidate,
+                spec,
+                command_id=claim.command_id,
+                claim=claim,
+            )
+            return
+
+        self._fail_launch(claim, "all launch candidates failed: " + "; ".join(errors))
+
+    def _reconcile_claim(
+        self, claim: CommandClaim, session: Mapping[str, Any], payload: Mapping[str, Any]
+    ) -> None:
+        attempt = payload.get("attempt")
+        if not isinstance(attempt, dict):
+            self.store.set_session_state(
+                claim.session_id,
+                "needs_attention",
+                failure_reason="reconciliation attempt is missing; manual review required",
+                now=self._now(),
+            )
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="failed",
+                error="reconciliation attempt is missing; reservation retained for manual review",
+                now=self._now(),
+            )
+            return
+        candidate = LaunchCandidate.from_dict(attempt)
+        provider = self.providers.get(candidate.provider_kind)
+        if provider is None:
+            self.store.set_session_state(
+                claim.session_id,
+                "needs_attention",
+                failure_reason="reconciliation provider is not configured",
+                now=self._now(),
+            )
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="failed",
+                error="reconciliation provider is not configured; reservation retained",
+                now=self._now(),
+            )
+            return
+        spec = self._spec(session, candidate, claim.intent_id)
+        match = self._find_marker(provider, spec)
+        if match is None:
+            deadline = payload.get("reconcile_deadline")
+            if isinstance(deadline, str) and self._now() >= deadline:
+                self.store.set_session_state(
+                    claim.session_id,
+                    "needs_attention",
+                    failure_reason="create reconciliation deadline expired",
+                    now=self._now(),
+                )
+                self.store.finish_command(
+                    claim.command_id,
+                    claim.claim_token,
+                    outcome="failed",
+                    error="create reconciliation deadline expired; reservation retained",
+                    now=self._now(),
+                )
+                return
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="reconciliation_required",
+                error="no provider resource matches the launch marker yet",
+                next_at=_after(self._now(), 60),
+                now=self._now(),
+            )
+            return
+        if isinstance(match, list):
+            self.store.set_session_state(
+                claim.session_id,
+                "needs_attention",
+                failure_reason="multiple provider resources match the launch marker",
+                now=self._now(),
+            )
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="failed",
+                error="multiple provider resources match the launch marker",
+                now=self._now(),
+            )
+            return
+        if not self._matches_launch(match, spec, candidate.provider_kind):
+            self.store.bind_session(
+                claim.session_id,
+                remote_id=match.provider_id,
+                hourly_rate=match.hourly_rate,
+                currency=match.currency,
+                storage_size_gb=match.volume_gb or spec.volume_gb,
+                state="needs_attention",
+                now=self._now(),
+            )
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="failed",
+                error="reconciled provider resource does not match the launch; bound for review",
+                now=self._now(),
+            )
+            return
+        current = self.store.get_session(claim.session_id)
+        if current is not None and current.get("remote_id"):
+            if current["remote_id"] != match.provider_id:
+                self.store.set_session_state(
+                    claim.session_id,
+                    "needs_attention",
+                    failure_reason="session is bound to a different provider resource",
+                    now=self._now(),
+                )
+                self.store.finish_command(
+                    claim.command_id,
+                    claim.claim_token,
+                    outcome="failed",
+                    error="session is bound to a different provider resource",
+                    now=self._now(),
+                )
+                return
+            if current["state"] == "starting":
+                self.store.enqueue_command(
+                    session_id=claim.session_id,
+                    kind="provision",
+                    payload={},
+                    now=self._now(),
+                )
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="succeeded",
+                result={"provider_id": match.provider_id, "already_bound": True},
+                now=self._now(),
+            )
+            return
+        self.store.bind_session(
+            claim.session_id,
+            remote_id=match.provider_id,
+            hourly_rate=match.hourly_rate,
+            currency=match.currency,
+            storage_size_gb=spec.volume_gb,
+            state="starting",
+            now=self._now(),
+        )
+        self.store.enqueue_command(
+            session_id=claim.session_id,
+            kind="provision",
+            payload={},
+            now=self._now(),
+        )
+        self.store.finish_command(
+            claim.command_id,
+            claim.claim_token,
+            outcome="succeeded",
+            result={"provider_id": match.provider_id, "reconciled": True},
+            now=self._now(),
+        )
+
+    def _bind_and_provision(
+        self,
+        session: Mapping[str, Any],
+        pod: ProviderPod,
+        candidate: LaunchCandidate,
+        spec: LaunchSpec,
+        *,
+        command_id: str,
+        claim: CommandClaim | None = None,
+    ) -> None:
+        self.store.bind_session(
+            session["id"],
+            remote_id=pod.provider_id,
+            hourly_rate=pod.hourly_rate,
+            currency=pod.currency,
+            storage_size_gb=spec.volume_gb,
+            state="starting",
+            now=self._now(),
+        )
+        self.store.enqueue_command(
+            session_id=session["id"],
+            kind="provision",
+            payload={},
+            now=self._now(),
+        )
+        if claim is not None:
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="succeeded",
+                result={
+                    "provider_id": pod.provider_id,
+                    "provider_kind": candidate.provider_kind,
+                    "gpu_model": candidate.gpu_model,
+                    "state": pod.state,
+                },
+                now=self._now(),
+            )
+        elif command_id:
+            self.store.set_command_state(
+                command_id,
+                "succeeded",
+                now=self._now(),
+            )
+
+    def _fail_launch(self, claim: CommandClaim, detail: str) -> None:
+        self.store.set_session_state(
+            claim.session_id, "failed", failure_reason=detail, now=self._now()
+        )
+        self.store.release_reservation(claim.session_id, now=self._now())
+        self.store.finish_command(
+            claim.command_id,
+            claim.claim_token,
+            outcome="failed",
+            error=detail[:2000],
+            now=self._now(),
+        )
+
+    # --------------------------------------------------------------- provision
+
+    def _process_provision(self, claim: CommandClaim) -> None:
+        session = self.store.get_session(claim.session_id)
+        if session is None or not session.get("remote_id"):
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="failed",
+                error="session has no bound provider resource",
+                now=self._now(),
+            )
+            return
+        if session["state"] == "running":
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="succeeded",
+                result={"already_running": True},
+                now=self._now(),
+            )
+            return
+        if session["state"] in {"stopping", "deleted", "failed", "needs_attention"}:
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="failed",
+                error=f"session is {session['state']}; provisioning skipped",
+                now=self._now(),
+            )
+            return
+        if self.store.get_active_shutdown_for_session(session["id"]) is not None:
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="failed",
+                error="shutdown is active; provisioning skipped",
+                now=self._now(),
+            )
+            return
+        provider = self.providers.get(session["provider_kind"])
+        if provider is None:
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="failed",
+                error="provider is not configured",
+                now=self._now(),
+            )
+            return
+        try:
+            connection = provider.connection(session["remote_id"])
+        except Exception:
+            connection = None
+        if connection is None or not connection.ready:
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="pending",
+                error="SSH is not ready yet",
+                next_at=_after(self._now(), 30),
+                now=self._now(),
+            )
+            return
+        try:
+            ensure_host_key(
+                provider,
+                connection,
+                remote_id=session["remote_id"],
+                known_hosts=self.settings.ssh_known_hosts,
+            )
+            transport = self.transport_factory(session["provider_kind"], session, connection)
+            workload = self._workload(session["workload"])
+            ctx = ProvisionContext(
+                session=_session_context(session), purpose=session["purpose"]
+            )
+            info = workload.provision(ctx, transport)
+            if not self.store.set_session_running(
+                session["id"], connection_info=info, now=self._now()
+            ):
+                try:
+                    self.store.finish_command(
+                        claim.command_id,
+                        claim.claim_token,
+                        outcome="failed",
+                        error="session left starting or shutdown started during provisioning",
+                        now=self._now(),
+                    )
+                except Exception:  # noqa: BLE001 - terminal state won the race
+                    pass
+                return
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="succeeded",
+                result={"connection": info},
+                now=self._now(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            if "host key is not available yet" in str(exc).lower():
+                self.store.finish_command(
+                    claim.command_id,
+                    claim.claim_token,
+                    outcome="pending",
+                    error="provider host key is not ready yet",
+                    next_at=_after(self._now(), 30),
+                    now=self._now(),
+                )
+                return
+            if self.store.get_active_shutdown_for_session(session["id"]) is not None:
+                return
+            command = self.store.get_command(claim.command_id)
+            if command is not None and command["state"] == "cancelled":
+                return
+            detail = f"provisioning failed ({type(exc).__name__}): {exc}"
+            if not self.store.mark_session_needs_attention(
+                session["id"], detail, now=self._now()
+            ):
+                return
+            try:
+                self.store.finish_command(
+                    claim.command_id,
+                    claim.claim_token,
+                    outcome="failed",
+                    error=detail[:2000],
+                    now=self._now(),
+                )
+            except Exception:  # noqa: BLE001 - terminal state won the race
+                pass
+            self.store.add_event(
+                session_id=session["id"],
+                kind="provision_failed",
+                detail=detail,
+                now=self._now(),
+            )
+
+    # --------------------------------------------------------------- shutdown
+
+    def _run_shutdown(self, shutdown_id: str) -> None:
+        claim = self.store.claim_shutdown(
+            shutdown_id, self.worker_id, lease_seconds=1800, now=self._now()
+        )
+        if claim is None:
+            return
+        if claim.state == "cleanup_uncertain":
+            self.store.release_shutdown_claim(
+                shutdown_id,
+                claim.claim_token,
+                state="cleanup_uncertain",
+                now=self._now(),
+            )
+            return
+        shutdown = self.store.get_shutdown(shutdown_id)
+        if shutdown is None:
+            return
+        session = self.store.get_session(claim.session_id)
+        if session is None or not session.get("remote_id"):
+            self.store.mark_cleanup_uncertain(
+                shutdown_id,
+                "session has no bound remote resource",
+                claim_token=claim.claim_token,
+                now=self._now(),
+            )
+            return
+        provider = self.providers.get(session["provider_kind"])
+        if provider is None:
+            self.store.release_shutdown_claim(
+                shutdown_id,
+                claim.claim_token,
+                state="collecting",
+                detail="provider is not configured",
+                now=self._now(),
+            )
+            return
+
+        if claim.state == "pending":
+            self.store.set_shutdown_state(
+                shutdown_id, claim.claim_token, "collecting", now=self._now()
+            )
+            claim = _replace_shutdown_state(claim, "collecting")
+
+        if claim.state in {"collecting", "awaiting_safety"}:
+            workload = self._workload(session["workload"])
+            try:
+                decision = workload.collect_before_shutdown(
+                    _session_context(session), force=claim.force
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.store.release_shutdown_claim(
+                    shutdown_id,
+                    claim.claim_token,
+                    state="collecting",
+                    detail=f"workload safety check failed: {type(exc).__name__}",
+                    now=self._now(),
+                )
+                return
+            if not decision.ready:
+                self.store.release_shutdown_claim(
+                    shutdown_id,
+                    claim.claim_token,
+                    state="awaiting_safety",
+                    detail=decision.reason,
+                    now=self._now(),
+                )
+                return
+
+            if not shutdown.get("inventory_complete"):
+                try:
+                    resources = provider.list_storage(session["remote_id"])
+                except Exception as exc:  # noqa: BLE001
+                    self.store.release_shutdown_claim(
+                        shutdown_id,
+                        claim.claim_token,
+                        state="collecting",
+                        detail=f"storage inventory failed: {type(exc).__name__}",
+                        now=self._now(),
+                    )
+                    return
+                records = [
+                    {
+                        "storage_id": item.provider_id,
+                        "kind": item.kind,
+                        "size_gb": item.size_gb,
+                        "attached_resource_ids": list(item.attached_resource_ids),
+                        "shared": item.shared,
+                        "deleted_with_pod": item.deleted_with_pod,
+                        "billing_note": item.billing_note,
+                        "inventory_complete": item.inventory_complete,
+                        "inventory_note": item.inventory_note,
+                    }
+                    for item in resources
+                ]
+                try:
+                    pod_present = provider.inspect(session["remote_id"]) is not None
+                except Exception:  # noqa: BLE001
+                    pod_present = True
+                complete = (not pod_present and not records) or (
+                    bool(records) and all(item["inventory_complete"] for item in records)
+                )
+                self.store.persist_inventory(
+                    shutdown_id,
+                    resources=records,
+                    complete=complete,
+                    expected=len(records),
+                    now=self._now(),
+                )
+                if not complete:
+                    self.store.release_shutdown_claim(
+                        shutdown_id,
+                        claim.claim_token,
+                        state="collecting",
+                        detail="provider storage inventory is incomplete",
+                        now=self._now(),
+                    )
+                    return
+
+            self.store.set_shutdown_state(
+                shutdown_id, claim.claim_token, "deleting", now=self._now()
+            )
+            claim = _replace_shutdown_state(claim, "deleting")
+
+        if claim.state == "deleting":
+            try:
+                current = provider.inspect(session["remote_id"])
+            except Exception as exc:  # noqa: BLE001
+                self.store.mark_cleanup_uncertain(
+                    shutdown_id,
+                    f"VM inspection failed: {type(exc).__name__}",
+                    claim_token=claim.claim_token,
+                    now=self._now(),
+                )
+                return
+            if current is not None:
+                try:
+                    result = provider.terminate(session["remote_id"])
+                except Exception as exc:  # noqa: BLE001
+                    self.store.mark_cleanup_uncertain(
+                        shutdown_id,
+                        f"VM deletion failed: {type(exc).__name__}",
+                        claim_token=claim.claim_token,
+                        now=self._now(),
+                    )
+                    return
+                if not result.absence_confirmed:
+                    self.store.mark_cleanup_uncertain(
+                        shutdown_id,
+                        "VM deletion was not confirmed absent",
+                        claim_token=claim.claim_token,
+                        now=self._now(),
+                    )
+                    return
+            for resource in self.store.get_inventory(shutdown_id):
+                if resource["deletion_state"] == "deleted":
+                    continue
+                if resource["shared"]:
+                    self.store.mark_cleanup_uncertain(
+                        shutdown_id,
+                        "shared storage requires manual cleanup",
+                        claim_token=claim.claim_token,
+                        now=self._now(),
+                    )
+                    return
+                if resource["deleted_with_pod"]:
+                    self.store.set_storage_state(
+                        shutdown_id,
+                        resource["storage_id"],
+                        state="deleted",
+                        evidence="VM absence confirmed",
+                        now=self._now(),
+                    )
+                    continue
+                try:
+                    deletion = provider.delete_storage(resource["storage_id"])
+                except Exception as exc:  # noqa: BLE001
+                    self.store.mark_cleanup_uncertain(
+                        shutdown_id,
+                        f"storage deletion failed: {type(exc).__name__}",
+                        claim_token=claim.claim_token,
+                        now=self._now(),
+                    )
+                    return
+                if not deletion.absence_confirmed:
+                    self.store.mark_cleanup_uncertain(
+                        shutdown_id,
+                        "storage deletion was not confirmed absent",
+                        claim_token=claim.claim_token,
+                        now=self._now(),
+                    )
+                    return
+                self.store.set_storage_state(
+                    shutdown_id,
+                    resource["storage_id"],
+                    state="deleted",
+                    evidence=deletion.evidence,
+                    now=self._now(),
+                )
+            self.store.complete_shutdown(
+                shutdown_id, claim.claim_token, now=self._now()
+            )
+            workload = self._workload(session["workload"])
+            workload.on_shutdown_complete(_session_context(session))
+
+    # --------------------------------------------------------------- helpers
+
+    def _workload(self, name: str) -> Workload:
+        workload = self.workloads.get(name)
+        if workload is None:
+            raise KernelError(f"unknown workload: {name}")
+        return workload
+
+    def _spec(
+        self,
+        session: Mapping[str, Any],
+        candidate: LaunchCandidate,
+        intent_id: str | None,
+    ) -> LaunchSpec:
+        return LaunchSpec(
+            intent_id=intent_id or session["id"],
+            name=f"gpu-lease-{session['workload']}",
+            image=candidate.image,
+            purpose=session["purpose"],
+            gpu_model=candidate.gpu_model,
+            gpu_count=1,
+            volume_gb=candidate.storage_size_gb,
+        )
+
+    def _find_marker(
+        self, provider: Any, spec: LaunchSpec
+    ) -> ProviderPod | list[ProviderPod] | None:
+        suffix = _marker_suffix(spec.intent_id)
+        try:
+            pods = [
+                pod
+                for pod in provider.list_pods()
+                if pod.name.endswith(suffix)
+                and pod.state not in {"terminated", "deleted"}
+            ]
+        except Exception as exc:  # noqa: BLE001
+            raise KernelError(f"provider reconciliation failed: {type(exc).__name__}") from exc
+        if not pods:
+            return None
+        if len(pods) == 1:
+            return pods[0]
+        return pods
+
+    @staticmethod
+    def _matches_launch(
+        pod: ProviderPod, spec: LaunchSpec, provider_kind: str
+    ) -> bool:
+        if not pod.provider_id or not pod.name.endswith(_marker_suffix(spec.intent_id)):
+            return False
+        if pod.state in {"terminated", "failed", "deleted"}:
+            return False
+        expected_id = provider_gpu_id(provider_kind, spec.gpu_model)
+        if expected_id is None:
+            return False
+        if normalize_gpu_model(pod.gpu_model or "") != normalize_gpu_model(expected_id):
+            return False
+        if pod.gpu_count != 1:
+            return False
+        if pod.volume_gb != spec.volume_gb:
+            return False
+        return True
+
+    def _default_transport(
+        self, provider_kind: str, session: Mapping[str, Any], connection: Any
+    ) -> Any:
+        key = self.settings.ssh_key_for(provider_kind)
+        if key is None or not Path(key).is_file():
+            raise KernelError(f"SSH private key for {provider_kind} is not configured")
+        return SSHTransport(
+            connection,
+            private_key=Path(key),
+            known_hosts=self.settings.ssh_known_hosts,
+        )
+
+    def _now(self) -> str:
+        value = self.clock()
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _marker_suffix(intent_id: str) -> str:
+    marker = re.sub(r"[^A-Za-z0-9]", "", intent_id)[:12]
+    if len(marker) < 8:
+        raise ValueError("intent ID is too short for a marker")
+    return f"-gpu-lease-{marker}"
+
+
+def _seconds_between(start: str, end: str) -> int:
+    start_dt = datetime.fromisoformat(start)
+    end_dt = datetime.fromisoformat(end)
+    if start_dt.tzinfo is None:
+        start_dt = start_dt.replace(tzinfo=timezone.utc)
+    if end_dt.tzinfo is None:
+        end_dt = end_dt.replace(tzinfo=timezone.utc)
+    return int((end_dt - start_dt).total_seconds())
+
+
+def _after(value: str, seconds: int) -> str:
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (parsed + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+
+def _session_context(row: Mapping[str, Any]) -> SessionContext:
+    connection = row.get("connection_json")
+    return SessionContext(
+        id=row["id"],
+        provider_kind=row["provider_kind"],
+        remote_id=row.get("remote_id"),
+        workload=row["workload"],
+        purpose=row["purpose"],
+        state=row["state"],
+        hourly_rate=row.get("hourly_rate"),
+        currency=row.get("currency"),
+        storage_size_gb=row.get("storage_size_gb"),
+        ttl_seconds=int(row.get("ttl_seconds") or 0),
+        connection=json.loads(connection) if connection else None,
+        safe_to_delete_at=row.get("safe_to_delete_at"),
+        safe_to_delete_note=row.get("safe_to_delete_note"),
+    )
+
+
+def _public_session(row: Mapping[str, Any]) -> dict[str, Any]:
+    connection = row.get("connection_json")
+    return {
+        "id": row["id"],
+        "workload": row["workload"],
+        "provider": row["provider_kind"],
+        "remote_id": row.get("remote_id"),
+        "state": row["state"],
+        "purpose": row["purpose"],
+        "hourly_rate": row.get("hourly_rate"),
+        "currency": row.get("currency"),
+        "storage_size_gb": row.get("storage_size_gb"),
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+        "ttl_seconds": row.get("ttl_seconds"),
+        "connection": json.loads(connection) if connection else None,
+        "safe_to_delete_at": row.get("safe_to_delete_at"),
+        "safe_to_delete_note": row.get("safe_to_delete_note"),
+        "failure_reason": row.get("failure_reason"),
+    }
+
+
+def _public_shutdown(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "state": row["state"],
+        "reason": row["reason"],
+        "force": bool(row["force"]),
+        "detail": row.get("detail"),
+        "inventory_complete": bool(row.get("inventory_complete")),
+        "created_at": row.get("created_at"),
+        "completed_at": row.get("completed_at"),
+    }
+
+
+def _replace_shutdown_state(claim: Any, state: str) -> Any:
+    return type(claim)(
+        shutdown_id=claim.shutdown_id,
+        session_id=claim.session_id,
+        reason=claim.reason,
+        force=claim.force,
+        state=state,
+        claim_token=claim.claim_token,
+        attempts=claim.attempts,
+    )
