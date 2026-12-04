@@ -19,8 +19,9 @@ Tailscale) belongs in `desktop-provision`; app install/launch recipes belong in
 
 ## Status
 
-The v1 control plane is implemented and live-verified on Hyperstack. See the
-design and evidence documents under `docs/designs/`.
+The v1 control plane is implemented and live-verified on Hyperstack. Historical
+design and acceptance records are kept in the private archive repository, not in
+this public control-plane repository.
 
 ## Language
 
