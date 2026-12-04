@@ -237,6 +237,8 @@ def _validate_bind_host(value: str) -> None:
     except ValueError as exc:
         raise ValueError("GPU_LEASE_BIND_HOST must be an IP address") from exc
     if address.is_unspecified:
+        if os.environ.get("GPU_LEASE_ALLOW_ANY_BIND") == "1":
+            return
         raise ValueError("GPU_LEASE_BIND_HOST must not be 0.0.0.0 or ::")
     if address.is_loopback:
         return
