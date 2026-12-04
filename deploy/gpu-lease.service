@@ -1,0 +1,19 @@
+[Unit]
+Description=GPU Lease control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=eriel
+Group=eriel
+WorkingDirectory=/home/eriel/gpu-lease
+EnvironmentFile=/home/eriel/.config/gpu-lease/manager.env
+ExecStart=/home/eriel/gpu-lease/.venv/bin/gpu-lease serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
