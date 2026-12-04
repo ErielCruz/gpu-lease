@@ -70,6 +70,18 @@ pip install -e ../gpu-lease-apps
 gpu-lease capacity --workload <workload-id>
 ```
 
+## Container build
+
+The control-plane image installs the desktop and app plugin wheels:
+
+```sh
+./scripts/build-image.sh
+```
+
+The script builds `desktop-provision` and `gpu-lease-apps` from sibling
+checkouts, then builds `gpu-lease:local`. The wheels are build artifacts and are
+not committed.
+
 ## API
 
 | Method | Path | Purpose |
