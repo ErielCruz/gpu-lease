@@ -4,6 +4,13 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-client ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
+# The deployment runs this container as UID/GID 1000 (compose `user: "1000:1000"`).
+# OpenSSH aborts with "No user exists for uid 1000" when the current uid has no
+# passwd entry, so give it one.
+RUN groupadd --gid 1000 app \
+ && useradd --uid 1000 --gid app --create-home --shell /usr/sbin/nologin app
+ENV HOME=/home/app
+
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY gpu_lease ./gpu_lease
