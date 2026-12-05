@@ -25,7 +25,9 @@ class FakeTransport:
     def run_script(self, script: str, *, timeout: int = 300, env: Mapping[str, str] | None = None):
         self.scripts.append(script)
         self.env.update(env or {})
-        return CommandResult(1 if self.fail else 0, "", "boom" if self.fail else "")
+        if self.fail:
+            return CommandResult(1, "", "boom")
+        return CommandResult(0, "STUDIO_OWNER=worker\nSTUDIO_PRIVILEGE=runuser\n")
 
     def upload(self, local_path: str, remote_path: str) -> None:
         raise AssertionError("the readiness workload uploads nothing")
@@ -136,7 +138,7 @@ class WorkloadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.workload.normalize_volume("runpod", 5)
 
-    def test_provision_makes_the_machine_ready_and_reports_job_facts(self) -> None:
+    def test_provision_makes_the_machine_ready_and_reports_the_layout(self) -> None:
         transport = FakeTransport()
         info = self.workload.provision(provision_ctx(), transport)
         self.assertEqual(transport.scripts, [BOOTSTRAP])
@@ -145,9 +147,32 @@ class WorkloadTests(unittest.TestCase):
             {"STUDIO_JOB_USER": "worker", "STUDIO_JOB_ROOT": "/opt/studio-jobs", "STUDIO_VENV": "/opt/studio-venv"},
         )
         self.assertEqual(info["kind"], "studio-gpu")
-        self.assertEqual(info["job_user"], "worker")
+        self.assertEqual(info["owner"], "worker")
+        self.assertEqual(info["privilege"], "runuser")
+        self.assertEqual(info["venv"], "/opt/studio-venv")
         self.assertEqual(info["job_root"], "/opt/studio-jobs")
         self.assertEqual(info["python"], "/opt/studio-venv/bin/python")
+        self.assertEqual(info["layout_version"], 1)
+
+    def test_provision_requires_the_owner_and_privilege_markers(self) -> None:
+        class NoMarkers(FakeTransport):
+            def run_script(self, script, *, timeout=300, env=None):
+                self.scripts.append(script)
+                return CommandResult(0, "studio-gpu machine ready\n", "")
+
+        with self.assertRaises(ValueError):
+            self.workload.provision(provision_ctx(), NoMarkers())
+
+    def test_venv_is_owned_by_the_job_owner_and_owner_only(self) -> None:
+        self.assertIn('chown -R "$JOB_OWNER":"$JOB_OWNER" "$STUDIO_VENV"', BOOTSTRAP)
+        self.assertIn('chmod -R u+rwX,go-rwx "$STUDIO_VENV"', BOOTSTRAP)
+        self.assertNotIn("chown -R root:root", BOOTSTRAP)
+        self.assertNotIn("chmod -R a+rX", BOOTSTRAP)
+
+    def test_root_or_non_lowercase_job_user_is_rejected(self) -> None:
+        for name in ("root", "0", "Ubuntu", "bad user", "a" * 40):
+            with self.assertRaises(ValueError, msg=name):
+                StudioGpuSettings.from_environment({"GPU_LEASE_STUDIO_JOB_USER": name})
 
     def test_bootstrap_is_machine_readiness_only(self) -> None:
         # Workflow content must stay with the client's workflow registry.

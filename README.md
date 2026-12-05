@@ -57,6 +57,11 @@ readiness step for a studio job machine (driver sanity, base tools, a job user,
 a job root, a base venv, `/workspace`) — nothing studio-specific. On a root SSH
 login it creates the dedicated `worker` user; on a non-root login (Hyperstack's
 `ubuntu`) the job tree is owned by the login user, because jobs run as that user.
+The venv is owned by that unprivileged owner and is owner-only, so the client
+installs and runs the workflow environment as the owner, never as root. The
+workload reports the effective `owner`, `privilege` (`direct` or `runuser`),
+`venv`, `python`, `job_root`, and a `layout_version` on the session, and the
+client consumes those instead of choosing its own paths.
 
 Additional workloads are discovered through the `gpu_lease.workloads`
 entry-point group. A plugin provides:

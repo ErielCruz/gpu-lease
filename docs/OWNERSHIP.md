@@ -21,7 +21,10 @@ to do photographic work.
   (through workload plugins)
 - reservations and the global session cap
 - readiness hooks and the mark-safe shutdown safety gate; the built-in
-  `studio-gpu` workload makes a launched machine ready to take jobs
+  `studio-gpu` workload makes a launched machine ready to take jobs (the base
+  layout: a job user, a job root, and an owner-only venv owned by the effective
+  owner), and publishes that layout — `owner`, `privilege`, `venv`, `python`,
+  `job_root`, `layout_version` — on the session for the client to consume
 - storage inventory, deletion evidence, and absence confirmation
 - the lease window: renewal, expiry, and **automatic release** — a machine is
   released on schedule even if the client is dead, wedged, or silent
