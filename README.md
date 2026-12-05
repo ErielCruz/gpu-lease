@@ -15,7 +15,7 @@ GPU Lease owns the machine lifecycle:
 
 It does **not** own desktops or applications. A desktop (X11, Sunshine,
 Tailscale) belongs in `desktop-provision`; app install/launch recipes belong in
-`gpu-lease-apps`.
+`desktop-app-recipes`.
 
 ## Status
 
@@ -50,10 +50,16 @@ The API is at `http://127.0.0.1:8090`. It requires
 set `GPU_LEASE_ENABLE_DOCS=1` to expose `/docs` and `/openapi.json` on a trusted
 network.
 
-## Workload plugins
+## Workloads
 
-GPU Lease discovers workloads through the `gpu_lease.workloads` entry-point
-group. A plugin provides:
+GPU Lease ships one built-in workload, **`studio-gpu`**, the final machine
+readiness step for a studio job machine (driver sanity, base tools, a job user,
+a job root, a base venv, `/workspace`) — nothing studio-specific. On a root SSH
+login it creates the dedicated `worker` user; on a non-root login (Hyperstack's
+`ubuntu`) the job tree is owned by the login user, because jobs run as that user.
+
+Additional workloads are discovered through the `gpu_lease.workloads`
+entry-point group. A plugin provides:
 
 ```python
 def build(environ) -> Workload: ...
@@ -67,7 +73,7 @@ Install the desktop and app packages in the same environment as GPU Lease:
 
 ```sh
 pip install -e ../desktop-provision
-pip install -e ../gpu-lease-apps
+pip install -e ../desktop-app-recipes
 gpu-lease capacity --workload <workload-id>
 ```
 
@@ -79,7 +85,7 @@ The control-plane image installs the desktop and app plugin wheels:
 ./scripts/build-image.sh
 ```
 
-The script builds `desktop-provision` and `gpu-lease-apps` from sibling
+The script builds `desktop-provision` and `desktop-app-recipes` from sibling
 checkouts, then builds `gpu-lease:local`. The wheels are build artifacts and are
 not committed.
 
@@ -91,24 +97,52 @@ not committed.
 | GET | `/v1/providers` | configured providers, no secrets |
 | GET | `/v1/capacity` | cheapest-first offers |
 | POST | `/v1/sessions` | reserve and launch |
+| POST | `/v1/sessions/adopt` | bind an operator-created remote resource |
 | GET | `/v1/sessions` | list sessions |
-| GET | `/v1/sessions/{id}` | session + shutdown + events |
+| GET | `/v1/sessions/{id}` | session + ssh facts + shutdown + events |
+| POST | `/v1/sessions/{id}/renew` | slide the lease window (client keepalive) |
 | POST | `/v1/sessions/{id}/mark-safe` | workspace safe to delete |
 | POST | `/v1/sessions/{id}/shutdown` | request shutdown; `force` is explicit |
 | GET | `/v1/sessions/{id}/shutdown` | shutdown state |
 | POST | `/v1/sessions/{id}/shutdown/cancel` | cancel before deletion |
+| POST | `/v1/sessions/{id}/shutdown/confirm-inventory` | accept the storage inventory of a blocked shutdown |
 | POST | `/v1/sessions/{id}/shutdown/resolve` | resolve a `cleanup_uncertain` shutdown |
 | POST | `/v1/sessions/{id}/reconcile` | requeue a create reconciliation |
 | POST | `/v1/sessions/{id}/resolve-create` | select or release an unbound create |
 | POST | `/v1/sessions/{id}/abandon` | release a session with no remote resource |
-| GET | `/v1/events` | durable event log |
+| GET | `/v1/events` | durable event log; `after_id` cursor for polling clients |
+
+## Lifecycle notes
+
+- The lease window is enforced by this service: it starts when the session
+  becomes ready, slides forward on `/renew`, and auto-releases through the
+  fail-closed shutdown when renewals stop — even if the client is gone.
+- Clients follow state changes by polling `GET /v1/events?after_id=`: events
+  are durable and replay what a disconnected client missed.
+
+- Replaying a launch `intent_id` returns the same session while it is live.
+  Replaying the intent of a failed or deleted session returns `409`: issue a
+  new `intent_id`.
+- TTL expiry requests a shutdown; the workspace safety gate still applies
+  unless `GPU_LEASE_TTL_FORCE=1` is set. The TTL window is a usage window: the
+  clock starts when the session becomes ready, so queue and provisioning time
+  do not consume it. A session that never becomes ready expires from the moment
+  its provider resource was bound, and reservations that never bound a provider
+  resource are abandoned at TTL so a stuck launch cannot hold a session slot
+  forever.
+- A shutdown blocked on an empty or partial storage inventory stays in
+  `collecting` until the provider reports a complete inventory or the owner
+  calls `shutdown/confirm-inventory`. `force` never bypasses the inventory
+  gate; it only bypasses the workspace safety gate.
 
 ## Client boundary
 
 This service is AGPL-3.0. The proprietary studio manager must not import
 `gpu_lease` or run it in-process. It talks to the HTTP API only. Keep the two in
 separate processes and separate source trees; see the manager's
-`docs/LICENSING-BOUNDARY.md`.
+`docs/LICENSING-BOUNDARY.md`. What each side owns is defined in
+[docs/OWNERSHIP.md](docs/OWNERSHIP.md); contributions are governed by
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

@@ -12,6 +12,7 @@ from urllib.parse import quote
 from gpu_lease.providers.base import (
     CapacityItem,
     DeletionResult,
+    HTTPS_OPENER,
     JsonApiClient,
     LaunchSpec,
     RUNPOD_GPU_IDS,
@@ -46,6 +47,11 @@ _HOSTKEY_SERVER = (
     "        pass\n"
     f"HTTPServer(('0.0.0.0', {HOSTKEY_HTTP_PORT}), H).serve_forever()\n"
 )
+
+
+def _hostkey_url(pod_id: str) -> str:
+    """Runpod's TLS-authenticated proxy endpoint that publishes the host key."""
+    return f"https://{pod_id}-{HOSTKEY_HTTP_PORT}.proxy.runpod.net{HOSTKEY_PATH}"
 
 
 def _hostkey_startup() -> str:
@@ -229,16 +235,18 @@ class RunpodProvider(JsonApiClient):
         manager fetches it from ``https://<pod>-<port>.proxy.runpod.net/hostkey``,
         a channel authenticated by Runpod's TLS certificate, then enrolls it with
         strict checking. The published key is public, so no secret is exchanged.
+        Redirects are refused: following one would hand the pinned key to a host
+        that Runpod's certificate does not authenticate.
         """
         if not isinstance(pod_id, str) or not pod_id:
             raise ValueError("pod_id is required")
-        url = f"https://{pod_id}-{HOSTKEY_HTTP_PORT}.proxy.runpod.net{HOSTKEY_PATH}"
+        url = _hostkey_url(pod_id)
         request = urllib.request.Request(url, headers={"User-Agent": "ComfyStudioManager/0.1"})
         deadline = time.monotonic() + max(0.0, timeout_seconds)
         detail = "not reachable yet"
         while True:
             try:
-                with urllib.request.urlopen(request, timeout=10) as response:
+                with HTTPS_OPENER.open(request, timeout=10) as response:
                     key = response.read(4096).decode("ascii", "replace").strip()
                 if key.startswith("ssh-ed25519 "):
                     return key

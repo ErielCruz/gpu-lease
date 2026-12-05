@@ -9,13 +9,20 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from gpu_lease.config import Settings
 from gpu_lease.kernel import Kernel, KernelError, NoCapacity
 from gpu_lease.models import LaunchRequest
 from gpu_lease.providers.base import ProviderError
-from gpu_lease.store import CapacityExceeded, IntentConflict, StateConflict, Store, StoreError
+from gpu_lease.store import (
+    CapacityExceeded,
+    IntentConflict,
+    SCHEMA_VERSION,
+    StateConflict,
+    Store,
+    StoreError,
+)
 
 MAX_BODY_BYTES = 64 * 1024
 
@@ -29,10 +36,24 @@ class CreateSessionRequest(BaseModel):
     ttl_minutes: int | None = Field(default=None, ge=15, le=1440)
     intent_id: str | None = None
 
+    @field_validator("workload", "purpose", "gpu")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
 
 class ShutdownRequest(BaseModel):
     reason: str = Field(default="owner_request", min_length=1, max_length=120)
     force: bool = False
+
+    @field_validator("reason")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
 
 
 class MarkSafeRequest(BaseModel):
@@ -41,6 +62,13 @@ class MarkSafeRequest(BaseModel):
 
 class CancelShutdownRequest(BaseModel):
     reason: str = Field(default="owner_cancel", min_length=1, max_length=120)
+
+    @field_validator("reason")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
 
 
 class ResolveCleanupRequest(BaseModel):
@@ -53,6 +81,28 @@ class ResolveCreateRequest(BaseModel):
     release: bool = False
     provider_id: str | None = None
     note: str = Field(default="", max_length=1000)
+
+
+class ConfirmInventoryRequest(BaseModel):
+    note: str = Field(default="", max_length=1000)
+
+
+class AdoptSessionRequest(BaseModel):
+    provider_kind: str = Field(min_length=1, max_length=40)
+    remote_id: str = Field(min_length=1, max_length=200)
+    workload: str = Field(min_length=1, max_length=80)
+    purpose: str = Field(min_length=1, max_length=200)
+    gpu: str | None = Field(default=None, min_length=1, max_length=40)
+    account_ref: str | None = Field(default=None, max_length=80)
+    volume_gb: int | None = Field(default=None, ge=1, le=10000)
+    ttl_minutes: int | None = Field(default=None, ge=15, le=1440)
+
+    @field_validator("purpose", "remote_id", "workload")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
 
 
 def create_app(kernel: Kernel, store: Store, settings: Settings) -> FastAPI:
@@ -163,7 +213,7 @@ def create_app(kernel: Kernel, store: Store, settings: Settings) -> FastAPI:
 
     @app.get("/healthz")
     def healthz():
-        return {"ok": True, "schema": 1}
+        return {"ok": True, "schema": SCHEMA_VERSION}
 
     @app.get("/v1/providers", dependencies=[Depends(auth)])
     def providers():
@@ -231,6 +281,19 @@ def create_app(kernel: Kernel, store: Store, settings: Settings) -> FastAPI:
             "gpu": _session_gpu(store, intent.session_id),
         }
 
+    @app.post("/v1/sessions/adopt", status_code=201, dependencies=[Depends(auth)])
+    def adopt_session(body: AdoptSessionRequest):
+        return kernel.adopt(
+            provider_kind=body.provider_kind,
+            remote_id=body.remote_id,
+            workload=body.workload,
+            purpose=body.purpose,
+            account_ref=body.account_ref,
+            gpu_model=body.gpu,
+            volume_gb=body.volume_gb,
+            ttl_minutes=body.ttl_minutes,
+        )
+
     @app.get("/v1/sessions", dependencies=[Depends(auth)])
     def list_sessions(limit: int = Query(default=100, ge=1, le=500)):
         return {"sessions": [_public(row) for row in store.list_sessions(limit=limit)]}
@@ -240,6 +303,11 @@ def create_app(kernel: Kernel, store: Store, settings: Settings) -> FastAPI:
         if store.get_session(session_id) is None:
             raise HTTPException(status_code=404, detail="session does not exist")
         return kernel.status(session_id)
+
+    @app.post("/v1/sessions/{session_id}/renew", dependencies=[Depends(auth)])
+    def renew_session(session_id: str):
+        _require_session(store, session_id)
+        return kernel.renew(session_id)
 
     @app.post("/v1/sessions/{session_id}/mark-safe", dependencies=[Depends(auth)])
     def mark_safe(session_id: str, body: MarkSafeRequest):
@@ -299,6 +367,14 @@ def create_app(kernel: Kernel, store: Store, settings: Settings) -> FastAPI:
         )
         return {"session_id": session_id, "released": body.release}
 
+    @app.post(
+        "/v1/sessions/{session_id}/shutdown/confirm-inventory",
+        dependencies=[Depends(auth)],
+    )
+    def confirm_inventory(session_id: str, body: ConfirmInventoryRequest):
+        _require_session(store, session_id)
+        return kernel.confirm_inventory(session_id, body.note)
+
     @app.post("/v1/sessions/{session_id}/provision", dependencies=[Depends(auth)])
     def retry_provision(session_id: str):
         _require_session(store, session_id)
@@ -319,8 +395,13 @@ def create_app(kernel: Kernel, store: Store, settings: Settings) -> FastAPI:
     def events(
         session_id: str | None = Query(default=None),
         limit: int = Query(default=200, ge=1, le=1000),
+        after_id: int | None = Query(default=None, ge=0),
     ):
-        return {"events": store.list_events(session_id=session_id, limit=limit)}
+        return {
+            "events": store.list_events(
+                session_id=session_id, limit=limit, after_id=after_id
+            )
+        }
 
     return app
 

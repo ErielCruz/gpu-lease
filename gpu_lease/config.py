@@ -36,6 +36,7 @@ class Settings:
     cors_origins: tuple[str, ...] = ()
     enable_docs: bool = False
     log_level: str = "INFO"
+    ttl_force: bool = False
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] | None = None) -> "Settings":
@@ -52,7 +53,7 @@ class Settings:
             relative_to=data_root,
         )
         bind_host = env.get("GPU_LEASE_BIND_HOST", DEFAULT_BIND).strip() or DEFAULT_BIND
-        _validate_bind_host(bind_host)
+        _validate_bind_host(bind_host, env)
         port = _int(env.get("GPU_LEASE_PORT"), DEFAULT_PORT, lower=1, upper=65535)
         api_token = env.get("GPU_LEASE_API_TOKEN", "").strip()
         max_sessions = _int(
@@ -128,8 +129,7 @@ class Settings:
                 ssh_key_name=env.get("GPU_LEASE_HYPERSTACK_SSH_KEY_NAME")
                 or env.get("STUDIO_HYPERSTACK_SSH_KEY_NAME"),
                 ssh_cidr=env.get("GPU_LEASE_HYPERSTACK_SSH_CIDR")
-                or env.get("STUDIO_HYPERSTACK_SSH_CIDR")
-                or "0.0.0.0/0",
+                or env.get("STUDIO_HYPERSTACK_SSH_CIDR"),
             )
 
         cors = tuple(
@@ -152,6 +152,7 @@ class Settings:
             cors_origins=cors,
             enable_docs=_bool(env.get("GPU_LEASE_ENABLE_DOCS")),
             log_level=env.get("GPU_LEASE_LOG_LEVEL", "INFO").upper(),
+            ttl_force=_bool(env.get("GPU_LEASE_TTL_FORCE")),
         )
 
     def provider_connectors(self, *, transport=None) -> dict[str, object]:
@@ -231,13 +232,13 @@ def _float(raw: str | None, default: float, *, lower: float, upper: float) -> fl
     return value
 
 
-def _validate_bind_host(value: str) -> None:
+def _validate_bind_host(value: str, env: Mapping[str, str]) -> None:
     try:
         address = ipaddress.ip_address(value)
     except ValueError as exc:
         raise ValueError("GPU_LEASE_BIND_HOST must be an IP address") from exc
     if address.is_unspecified:
-        if os.environ.get("GPU_LEASE_ALLOW_ANY_BIND") == "1":
+        if env.get("GPU_LEASE_ALLOW_ANY_BIND") == "1":
             return
         raise ValueError("GPU_LEASE_BIND_HOST must not be 0.0.0.0 or ::")
     if address.is_loopback:
