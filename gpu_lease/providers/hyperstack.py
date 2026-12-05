@@ -490,7 +490,7 @@ class HyperstackProvider(JsonApiClient):
                 },
             ],
             "user_data": base64.b64encode(_cloud_init().encode("utf-8")).decode("ascii"),
-            "labels": ["comfy-studio-manager"],
+            "labels": ["studio-manager"],
         }
         try:
             payload = self.request_json(
