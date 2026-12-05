@@ -94,7 +94,7 @@ class HyperstackProvider(JsonApiClient):
         fallback_environment: str | None = None,
         fallback_region: str | None = None,
         ssh_key_name: str | None = None,
-        ssh_cidr: str = "0.0.0.0/0",
+        ssh_cidr: str | None = None,
         image: str | None = None,
         base_url: str = DEFAULT_BASE_URL,
         transport=None,
@@ -108,13 +108,15 @@ class HyperstackProvider(JsonApiClient):
         self.fallback_environment = (fallback_environment or "").strip() or None
         self.fallback_region = (fallback_region or "CANADA-1").strip().upper()
         self.ssh_key_name = (ssh_key_name or "").strip() or None
-        try:
-            ssh_network = ipaddress.ip_network(ssh_cidr.strip(), strict=False)
-        except ValueError as exc:
-            raise ValueError("Hyperstack SSH CIDR must be valid IPv4 CIDR") from exc
-        if ssh_network.version != 4:
-            raise ValueError("Hyperstack SSH CIDR must be IPv4")
-        self.ssh_cidr = str(ssh_network)
+        self.ssh_cidr: str | None = None
+        if (ssh_cidr or "").strip():
+            try:
+                ssh_network = ipaddress.ip_network(ssh_cidr.strip(), strict=False)
+            except ValueError as exc:
+                raise ValueError("Hyperstack SSH CIDR must be valid IPv4 CIDR") from exc
+            if ssh_network.version != 4:
+                raise ValueError("Hyperstack SSH CIDR must be IPv4")
+            self.ssh_cidr = str(ssh_network)
         self.image = (image or DEFAULT_IMAGE).strip()
         self._environment_cache: list[dict[str, Any]] | None = None
 
@@ -245,6 +247,13 @@ class HyperstackProvider(JsonApiClient):
                 if isinstance(flavor, dict):
                     result.append(flavor)
         return result
+
+    def _flavor_disk(self, region: str, flavor_name: str) -> int | None:
+        """Return the flavor's included root-disk size when the API reports it."""
+        for flavor in self._flavors(region):
+            if flavor.get("name") == flavor_name:
+                return _as_int(flavor.get("disk"))
+        return None
 
     @staticmethod
     def _display_model(flavor: dict[str, Any]) -> str | None:
@@ -416,11 +425,24 @@ class HyperstackProvider(JsonApiClient):
         if matched is None:
             raise ValueError("GPU model is not in the Hyperstack permitted list")
         display, flavor_spec = matched
+        if not self.ssh_cidr:
+            raise ProviderError(
+                ProviderErrorKind.INVALID_REQUEST,
+                "configure GPU_LEASE_HYPERSTACK_SSH_CIDR before launching",
+            )
         environment = self._environment_for_model(display)
         region = str(environment.get("region") or flavor_spec["region"]).upper()
         key_name = self._ensure_ssh_key(str(environment.get("name") or self.environment))
         self._ensure_image(region)
         items, prices = self._capacity(region)
+        disk = self._flavor_disk(region, flavor_spec["flavor"])
+        if disk is not None and disk > 0 and spec.volume_gb != disk:
+            raise ProviderError(
+                ProviderErrorKind.INVALID_REQUEST,
+                f"the Hyperstack flavor {flavor_spec['flavor']} includes a {disk} GB "
+                f"root disk; the requested volume of {spec.volume_gb} GB does not "
+                f"match it and would never validate after launch",
+            )
         capacity = next(
             (item for item in items if item.provider_model_id == flavor_spec["flavor"]),
             None,

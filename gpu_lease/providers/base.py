@@ -120,7 +120,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_HTTPS_OPENER = urllib.request.build_opener(_NoRedirect())
+# Public: also used by adapters whose request must stay on the host they
+# pinned trust to. A refused redirect surfaces as urllib's HTTPError.
+HTTPS_OPENER = urllib.request.build_opener(_NoRedirect())
 
 
 @dataclass(frozen=True)
@@ -158,7 +160,7 @@ class UrllibTransport:
             url, data=body, headers=dict(headers), method=method.upper()
         )
         try:
-            with _HTTPS_OPENER.open(request, timeout=timeout) as response:
+            with HTTPS_OPENER.open(request, timeout=timeout) as response:
                 return HttpResponse(
                     response.status,
                     dict(response.headers.items()),
@@ -271,8 +273,10 @@ class LaunchSpec:
         if len(marker) < 8:
             raise ValueError("intent_id must contain at least eight alphanumeric characters")
         suffix = f"-gpu-lease-{marker}"
+        if max_length <= len(suffix):
+            raise ValueError("max_length is too small to fit the launch marker")
         prefix = re.sub(r"[^A-Za-z0-9._-]+", "-", self.name).strip("-._") or "gpu-lease"
-        return f"{prefix[: max(1, max_length - len(suffix))]}{suffix}"
+        return f"{prefix[: max_length - len(suffix)]}{suffix}"
 
 
 @dataclass(frozen=True)

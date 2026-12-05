@@ -28,8 +28,14 @@ from gpu_lease.providers.base import (
     normalize_gpu_model,
     provider_gpu_id,
 )
-from gpu_lease.ssh import SSHTransport, ensure_host_key
-from gpu_lease.store import CommandClaim, IntentConflict, Store
+from gpu_lease.ssh import SSHTransport, ensure_host_key, pinned_host_key
+from gpu_lease.store import (
+    CommandClaim,
+    IntentConflict,
+    Store,
+    TERMINAL_SESSION_STATES,
+    USED_INTENT_MESSAGE,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -78,6 +84,7 @@ class Kernel:
         )
 
     def launch(self, request: LaunchRequest):
+        workload = self._workload(request.workload)
         existing = self.store.get_launch_intent(request.intent_id)
         if existing is not None:
             payload = self.store.get_launch_payload(request.intent_id) or {}
@@ -102,21 +109,13 @@ class Kernel:
                     raise IntentConflict("launch intent was reused with different data")
                 if tuple(stored_request.get("providers") or ()) != tuple(request.providers):
                     raise IntentConflict("launch intent was reused with different data")
+            session = self.store.get_session(existing.session_id)
+            if session is None or session["state"] in TERMINAL_SESSION_STATES:
+                # The intent was consumed and its session is over. Replaying it
+                # must never look like a queued launch.
+                raise IntentConflict(USED_INTENT_MESSAGE)
             return existing
-        hyperstack = self.settings.providers.get("hyperstack")
-        if hyperstack is not None and "hyperstack" in self.providers:
-            raw_cidr = (hyperstack.ssh_cidr or "").strip()
-            try:
-                network = ipaddress.ip_network(raw_cidr, strict=False)
-            except ValueError as exc:
-                raise KernelError(
-                    "GPU_LEASE_HYPERSTACK_SSH_CIDR must be a valid IPv4 CIDR"
-                ) from exc
-            if network.version != 4 or network.prefixlen < 24:
-                raise KernelError(
-                    "GPU_LEASE_HYPERSTACK_SSH_CIDR must be an IPv4 /24 or narrower operator CIDR"
-                )
-        workload = self._workload(request.workload)
+        self._check_hyperstack_policy(request, workload)
         result = build_offers(
             connectors=self.providers,
             provider_settings=self.settings.providers,
@@ -143,17 +142,32 @@ class Kernel:
 
     def run_once(self) -> bool:
         progressed = False
-        for shutdown_id in self.store.expire_ttl(now=self._now()):
+        for shutdown_id in self.store.expire_ttl(
+            force=self.settings.ttl_force, now=self._now()
+        ):
+            shutdown = self.store.get_shutdown(shutdown_id)
             self.store.add_event(
-                session_id=None,
+                session_id=shutdown["session_id"] if shutdown else None,
                 kind="ttl_shutdown_requested",
                 detail=f"shutdown {shutdown_id}",
                 now=self._now(),
             )
             progressed = True
 
+        for session_id in self.store.expire_unbound_ttl(now=self._now()):
+            self.store.add_event(
+                session_id=session_id,
+                kind="ttl_unbound_abandoned",
+                detail="TTL elapsed before a provider resource was bound",
+                now=self._now(),
+            )
+            progressed = True
+
         for shutdown in self.store.list_workable_shutdowns(limit=100):
-            self._run_shutdown(shutdown["id"])
+            try:
+                self._run_shutdown(shutdown["id"])
+            except Exception:  # noqa: BLE001 - one shutdown must not block the rest
+                _logger.exception("shutdown pass failed for %s", shutdown["id"])
             progressed = True
 
         claim = self.store.claim_command(
@@ -175,6 +189,23 @@ class Kernel:
             progressed = True
         return progressed
 
+    def recover_stale_claims(self) -> int:
+        """Release claims left by a dead worker; run once at worker startup.
+
+        The worker lock guarantees a single worker per database, so any claim
+        still held at startup belongs to a process that died. Without this, a
+        crashed worker's launch or shutdown stalls until its lease expires.
+        """
+        released = self.store.release_stale_claims(now=self._now())
+        if released:
+            self.store.add_event(
+                session_id=None,
+                kind="stale_claims_released",
+                detail=f"released {released} claim(s) left by a dead worker",
+                now=self._now(),
+            )
+        return released
+
     def status(self, session_id: str) -> dict[str, Any]:
         session = self.store.get_session(session_id)
         if session is None:
@@ -182,8 +213,41 @@ class Kernel:
         shutdown = self.store.get_shutdown_for_session(session_id)
         return {
             "session": _public_session(session),
+            "ssh": self._ssh_facts(session),
             "shutdown": _public_shutdown(shutdown) if shutdown else None,
             "events": self.store.list_events(session_id=session_id, limit=50),
+        }
+
+    def _ssh_facts(self, session: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Machine facts the client needs to reach a leased machine.
+
+        The client enrolls the pinned host key in its own trust store and opens
+        its own tunnels and job transports; provider access stays here.
+        """
+        remote_id = session.get("remote_id")
+        if not remote_id:
+            return None
+        provider = self.providers.get(session["provider_kind"])
+        if provider is None:
+            return None
+        try:
+            connection = provider.connection(remote_id)
+        except Exception:  # noqa: BLE001 - facts are advisory, status stays useful
+            return None
+        if connection is None:
+            return None
+        alias = connection.host_key_alias or (
+            connection.host
+            if connection.port == 22
+            else f"[{connection.host}]:{connection.port}"
+        )
+        return {
+            "host": connection.host,
+            "port": connection.port,
+            "username": connection.username,
+            "ready": connection.ready,
+            "host_key_alias": alias,
+            "host_key": pinned_host_key(self.settings.ssh_known_hosts, alias),
         }
 
     def reconcile(self, session_id: str) -> dict[str, Any]:
@@ -200,6 +264,117 @@ class Kernel:
 
     def mark_safe(self, session_id: str, note: str) -> bool:
         return self.store.mark_safe_to_delete(session_id, note, now=self._now())
+
+    def renew(self, session_id: str) -> dict[str, Any]:
+        """Slide the lease window: the client's durable 'still in use' signal."""
+        expires_at = self.store.renew_lease(session_id, now=self._now())
+        session = self.store.get_session(session_id)
+        self.store.add_event(
+            session_id=session_id,
+            kind="lease_renewed",
+            detail=f"lease window extended to {expires_at}",
+            now=self._now(),
+        )
+        return {
+            "session_id": session_id,
+            "state": session["state"] if session else None,
+            "lease_expires_at": expires_at,
+        }
+
+    def adopt(
+        self,
+        *,
+        provider_kind: str,
+        remote_id: str,
+        workload: str,
+        purpose: str,
+        account_ref: str | None = None,
+        gpu_model: str | None = None,
+        volume_gb: int | None = None,
+        ttl_minutes: int | None = None,
+    ) -> dict[str, Any]:
+        """Bind an operator-created remote resource (console VM) to a session.
+
+        The machine is inspected first so the session records real facts;
+        provisioning then runs through the normal workload plugin path.
+        """
+        workload_obj = self._workload(workload)
+        provider = self.providers.get(provider_kind)
+        if provider is None:
+            raise KernelError(f"provider is not configured: {provider_kind}")
+        if not purpose.strip():
+            raise KernelError("purpose must not be empty")
+        try:
+            pod = provider.inspect(str(remote_id))
+        except Exception as exc:  # noqa: BLE001
+            raise KernelError(f"could not inspect the remote resource: {type(exc).__name__}") from exc
+        if pod is None:
+            raise KernelError("the remote resource does not exist")
+        permitted = workload_obj.gpu_models(provider_kind)
+        if pod.gpu_model and not any(
+            normalize_gpu_model(pod.gpu_model) == normalize_gpu_model(name)
+            for name in permitted
+        ):
+            raise KernelError(
+                f"the remote resource GPU ({pod.gpu_model}) is not permitted for {workload}"
+            )
+        if gpu_model and not any(
+            normalize_gpu_model(gpu_model) == normalize_gpu_model(name) for name in permitted
+        ):
+            raise KernelError(f"GPU model is not permitted for {workload}")
+        ttl = ttl_minutes or self.settings.default_ttl_minutes
+        if not 15 <= ttl <= 1440:
+            raise KernelError("ttl_minutes must be between 15 and 1440")
+        try:
+            size = workload_obj.normalize_volume(provider_kind, volume_gb)
+        except ValueError as exc:
+            raise KernelError(str(exc)) from exc
+        settings = self.settings.providers.get(provider_kind)
+        session_id = self.store.adopt_session(
+            provider_kind=provider_kind,
+            account_ref=account_ref or (settings.account_ref if settings else "default"),
+            remote_id=str(remote_id),
+            workload=workload,
+            purpose=purpose.strip(),
+            volume_gb=size,
+            storage_size_gb=pod.volume_gb or size,
+            hourly_rate=pod.hourly_rate,
+            currency=pod.currency,
+            ttl_seconds=ttl * 60,
+            now=self._now(),
+        )
+        self.store.enqueue_command(
+            session_id=session_id, kind="provision", payload={}, now=self._now()
+        )
+        self.store.add_event(
+            session_id=session_id,
+            kind="session_adopted",
+            detail=f"adopted {provider_kind} resource {remote_id}",
+            now=self._now(),
+        )
+        session = self.store.get_session(session_id)
+        return {
+            "session_id": session_id,
+            "state": session["state"] if session else "starting",
+            "created": True,
+        }
+
+    def confirm_inventory(self, session_id: str, note: str) -> dict[str, Any]:
+        """Owner override for a shutdown blocked on an empty or partial inventory."""
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise KernelError("session does not exist")
+        shutdown = self.store.get_active_shutdown_for_session(session_id)
+        if shutdown is None:
+            raise KernelError("no active shutdown is awaiting an inventory")
+        self.store.confirm_inventory(shutdown["id"], note=note, now=self._now())
+        self.store.add_event(
+            session_id=session_id,
+            kind="inventory_confirmed",
+            detail=note or "owner confirmed the storage inventory",
+            now=self._now(),
+        )
+        return {"shutdown_id": shutdown["id"], "inventory_complete": True}
 
     def request_shutdown(
         self,
@@ -404,7 +579,10 @@ class Kernel:
             return
 
         errors: list[str] = []
+        skip_providers: set[str] = set()
         for candidate in candidates:
+            if candidate.provider_kind in skip_providers:
+                continue
             provider = self.providers.get(candidate.provider_kind)
             if provider is None:
                 errors.append(f"{candidate.provider_kind}: not configured")
@@ -455,16 +633,29 @@ class Kernel:
                     )
                     return
                 errors.append(f"{candidate.provider_kind}/{candidate.gpu_model}: {exc}")
+                # The provider rejected the create outright: nothing was
+                # created. Record that outcome so a crash while trying the
+                # remaining candidates cannot strand reconciliation on an
+                # attempt that definitely did not happen.
+                payload["create_attempted"] = False
+                payload["create_definite_failure"] = {
+                    "candidate": candidate.to_dict(),
+                    "error": str(exc)[:500],
+                }
+                self.store.update_command_payload(
+                    claim.command_id, claim.claim_token, payload, now=self._now()
+                )
                 if exc.kind in {
                     ProviderErrorKind.AUTHENTICATION,
                     ProviderErrorKind.AUTHORIZATION,
                     ProviderErrorKind.BILLING,
                     ProviderErrorKind.INVALID_REQUEST,
                 }:
-                    # A bad credential or request will not improve on another
-                    # candidate from the same provider. Continue to the next
-                    # provider, but do not retry this one.
-                    continue
+                    # A bad credential, billing problem, or rejected request
+                    # will not improve on another candidate from the same
+                    # provider. Skip the provider's remaining candidates and
+                    # continue with the next provider.
+                    skip_providers.add(candidate.provider_kind)
                 continue
 
             if not self._matches_launch(pod, spec, candidate.provider_kind):
@@ -955,11 +1146,18 @@ class Kernel:
                     now=self._now(),
                 )
                 if not complete:
+                    detail = (
+                        "provider reported no storage resources for a live VM; "
+                        "confirm the inventory to accept it"
+                        if not records
+                        else "provider storage inventory is incomplete; "
+                        "confirm the inventory to accept it"
+                    )
                     self.store.release_shutdown_claim(
                         shutdown_id,
                         claim.claim_token,
                         state="collecting",
-                        detail="provider storage inventory is incomplete",
+                        detail=detail,
                         now=self._now(),
                     )
                     return
@@ -1048,9 +1246,48 @@ class Kernel:
                 shutdown_id, claim.claim_token, now=self._now()
             )
             workload = self._workload(session["workload"])
-            workload.on_shutdown_complete(_session_context(session))
+            try:
+                workload.on_shutdown_complete(_session_context(session))
+            except Exception:  # noqa: BLE001 - the shutdown is already durable
+                _logger.exception(
+                    "on_shutdown_complete failed for session %s", session["id"]
+                )
 
     # --------------------------------------------------------------- helpers
+
+    def _check_hyperstack_policy(
+        self, request: LaunchRequest, workload: Workload
+    ) -> None:
+        """Validate the Hyperstack operator CIDR only when Hyperstack is usable.
+
+        A Hyperstack configuration problem must not block a launch that cannot
+        select Hyperstack in the first place.
+        """
+        if "hyperstack" not in self.providers:
+            return
+        if "hyperstack" not in workload.supported_providers:
+            return
+        allow = {item.strip().casefold() for item in request.providers if item.strip()}
+        if allow and "hyperstack" not in allow:
+            return
+        hyperstack = self.settings.providers.get("hyperstack")
+        if hyperstack is None:
+            return
+        raw_cidr = (hyperstack.ssh_cidr or "").strip()
+        if not raw_cidr:
+            raise KernelError(
+                "GPU_LEASE_HYPERSTACK_SSH_CIDR must be configured before launching"
+            )
+        try:
+            network = ipaddress.ip_network(raw_cidr, strict=False)
+        except ValueError as exc:
+            raise KernelError(
+                "GPU_LEASE_HYPERSTACK_SSH_CIDR must be a valid IPv4 CIDR"
+            ) from exc
+        if network.version != 4 or network.prefixlen < 24:
+            raise KernelError(
+                "GPU_LEASE_HYPERSTACK_SSH_CIDR must be an IPv4 /24 or narrower operator CIDR"
+            )
 
     def _workload(self, name: str) -> Workload:
         workload = self.workloads.get(name)
@@ -1155,6 +1392,15 @@ def _after(value: str, seconds: int) -> str:
     return (parsed + timedelta(seconds=seconds)).isoformat(timespec="seconds")
 
 
+def _lease_expiry(row: Mapping[str, Any]) -> str | None:
+    """Enforced lease deadline: window start (renewals slide it) plus TTL."""
+    start = row.get("ttl_started_at") or row.get("created_at")
+    ttl = int(row.get("ttl_seconds") or 0)
+    if not start or ttl <= 0:
+        return None
+    return _after(str(start), ttl)
+
+
 def _session_context(row: Mapping[str, Any]) -> SessionContext:
     connection = row.get("connection_json")
     return SessionContext(
@@ -1189,6 +1435,7 @@ def _public_session(row: Mapping[str, Any]) -> dict[str, Any]:
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),
         "ttl_seconds": row.get("ttl_seconds"),
+        "lease_expires_at": _lease_expiry(row),
         "connection": json.loads(connection) if connection else None,
         "safe_to_delete_at": row.get("safe_to_delete_at"),
         "safe_to_delete_note": row.get("safe_to_delete_note"),

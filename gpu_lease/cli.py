@@ -59,6 +59,7 @@ class WorkerLoop:
 
     def run_forever(self) -> None:
         self.acquire()
+        self.kernel.recover_stale_claims()
         try:
             while not self._stop.is_set():
                 try:
@@ -74,6 +75,7 @@ class WorkerLoop:
 
     def start(self) -> threading.Thread:
         self.acquire()
+        self.kernel.recover_stale_claims()
         thread = threading.Thread(target=self._run_locked, name="gpu-lease-worker", daemon=True)
         thread.start()
         return thread
@@ -135,6 +137,13 @@ def main(argv: list[str] | None = None) -> int:
     cancel = sub.add_parser("cancel-shutdown", help="cancel a shutdown before deletion")
     cancel.add_argument("session_id")
     cancel.add_argument("--reason", default="owner_cancel")
+
+    inventory = sub.add_parser(
+        "confirm-inventory",
+        help="accept the storage inventory of a shutdown blocked on an empty or partial inventory",
+    )
+    inventory.add_argument("session_id")
+    inventory.add_argument("--note", default="")
 
     reconcile = sub.add_parser("reconcile", help="force one read-only create reconciliation")
     reconcile.add_argument("session_id")
@@ -226,6 +235,9 @@ def main(argv: list[str] | None = None) -> int:
             kernel.cancel_shutdown(args.session_id, reason=args.reason)
             print(json.dumps({"cancelled": True}))
             return 0
+        if args.command == "confirm-inventory":
+            print(json.dumps(kernel.confirm_inventory(args.session_id, args.note)))
+            return 0
         if args.command == "reconcile":
             print(json.dumps(kernel.reconcile(args.session_id), indent=2, default=str))
             return 0
@@ -233,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
             kernel.abandon(args.session_id)
             print(json.dumps({"abandoned": True}))
             return 0
-    except (NoCapacity, CapacityExceeded, IntentConflict, StateConflict, RuntimeError) as exc:
+    except (NoCapacity, CapacityExceeded, IntentConflict, StateConflict, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 1

@@ -221,6 +221,15 @@ def _read_alias(path: Path, alias: str) -> str | None:
     return None
 
 
+def pinned_host_key(known_hosts: Path, alias: str) -> str | None:
+    """Return the pinned ``keytype base64`` pair for an alias, if enrolled.
+
+    Lets a client enroll the same provider-attested key in its own trust store
+    without ever taking a key from an SSH handshake.
+    """
+    return _read_alias(Path(known_hosts), alias)
+
+
 def _run(
     args: Sequence[str],
     *,

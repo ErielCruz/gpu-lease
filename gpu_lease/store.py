@@ -17,9 +17,13 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from gpu_lease.models import LaunchCandidate, LaunchIntent
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _ACTIVE_RESERVATION_STATES = ("reserved", "create_uncertain", "bound")
 _TERMINAL_SHUTDOWN_STATES = ("completed", "cancelled")
+TERMINAL_SESSION_STATES = ("failed", "deleted")
+USED_INTENT_MESSAGE = (
+    "launch intent was already used and released; issue a new intent_id"
+)
 
 
 class StoreError(RuntimeError):
@@ -88,6 +92,15 @@ class Store:
                 raise StoreError(
                     f"database schema {version} is newer than supported {SCHEMA_VERSION}"
                 )
+            if version < 2:
+                columns = {
+                    row["name"]
+                    for row in connection.execute("PRAGMA table_info(sessions)")
+                }
+                if "ttl_started_at" not in columns:
+                    connection.execute(
+                        "ALTER TABLE sessions ADD COLUMN ttl_started_at TEXT"
+                    )
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager
@@ -191,7 +204,8 @@ class Store:
 
         with self._transaction() as connection:
             existing = connection.execute(
-                """SELECT s.id, r.id AS reservation_id, c.id AS command_id, c.payload
+                """SELECT s.id, s.state, r.id AS reservation_id,
+                          c.id AS command_id, c.payload
                    FROM reservations r
                    JOIN sessions s ON s.id = r.session_id
                    JOIN commands c ON c.intent_id = r.intent_id
@@ -201,6 +215,8 @@ class Store:
             if existing is not None:
                 if existing["payload"] != payload_json:
                     raise IntentConflict("launch intent was reused with different data")
+                if existing["state"] in TERMINAL_SESSION_STATES:
+                    raise IntentConflict(USED_INTENT_MESSAGE)
                 return LaunchIntent(
                     session_id=existing["id"],
                     reservation_id=existing["reservation_id"],
@@ -269,6 +285,117 @@ class Store:
             intent_id=intent_id,
             created=True,
         )
+
+    def renew_lease(self, session_id: str, *, now: str | None = None) -> str:
+        """Slide the lease window forward: the clock restarts from now.
+
+        Renewal is the client's "still in use" signal. The window is enforced
+        regardless of client liveness: an unrenewed session is auto-released by
+        expire_ttl through the normal fail-closed shutdown.
+        """
+        timestamp = now or self.now()
+        with self._transaction() as connection:
+            cursor = connection.execute(
+                """UPDATE sessions
+                   SET ttl_started_at = ?, updated_at = ?
+                   WHERE id = ? AND remote_id IS NOT NULL
+                     AND state IN ('starting','running','needs_attention')
+                     AND NOT EXISTS (
+                         SELECT 1 FROM shutdowns d
+                         WHERE d.session_id = sessions.id
+                           AND d.state NOT IN ('completed','cancelled')
+                     )""",
+                (timestamp, timestamp, session_id),
+            )
+            if cursor.rowcount != 1:
+                raise StateConflict("session is not renewable")
+            row = connection.execute(
+                "SELECT ttl_seconds FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        return _after(timestamp, int(row["ttl_seconds"] or 0))
+
+    def adopt_session(
+        self,
+        *,
+        provider_kind: str,
+        account_ref: str,
+        remote_id: str,
+        workload: str,
+        purpose: str,
+        volume_gb: int,
+        ttl_seconds: int,
+        hourly_rate: float | None = None,
+        currency: str | None = None,
+        storage_size_gb: int | None = None,
+        connection_info: Mapping[str, Any] | None = None,
+        now: str | None = None,
+    ) -> str:
+        """Bind an operator-created remote resource to a new session.
+
+        Used for console-created machines. The session starts at ``starting``
+        with the reservation already bound and the lease window already
+        running (billing started before the lease existed); provisioning runs
+        through the normal command queue.
+        """
+        if not purpose.strip():
+            raise ValueError("purpose must not be empty")
+        if ttl_seconds < 60:
+            raise ValueError("ttl_seconds must be at least 60")
+        if volume_gb < 1:
+            raise ValueError("volume_gb must be positive")
+        timestamp = now or self.now()
+        with self._transaction() as connection:
+            provider_id = self._provider_id(connection, provider_kind, account_ref, timestamp)
+            bound = connection.execute(
+                "SELECT id FROM sessions WHERE provider_id = ? AND remote_id = ?",
+                (provider_id, remote_id),
+            ).fetchone()
+            if bound is not None:
+                raise StateConflict("the remote resource is already bound to a session")
+            active = connection.execute(
+                f"""SELECT COUNT(*) FROM reservations
+                    WHERE state IN ({','.join('?' for _ in _ACTIVE_RESERVATION_STATES)})""",
+                _ACTIVE_RESERVATION_STATES,
+            ).fetchone()[0]
+            if active >= self.max_sessions:
+                raise CapacityExceeded(
+                    f"GPU Lease already holds {active} of {self.max_sessions} sessions"
+                )
+            session_id = str(uuid.uuid4())
+            try:
+                connection.execute(
+                    """INSERT INTO sessions(
+                           id, provider_id, remote_id, workload, purpose, state,
+                           created_at, updated_at, hourly_rate, currency,
+                           storage_size_gb, ttl_seconds, ttl_started_at, connection_json
+                       ) VALUES (?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        session_id,
+                        provider_id,
+                        remote_id,
+                        workload,
+                        purpose,
+                        timestamp,
+                        timestamp,
+                        hourly_rate,
+                        currency,
+                        storage_size_gb,
+                        ttl_seconds,
+                        timestamp,
+                        _dump(connection_info) if connection_info is not None else None,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise StateConflict(
+                    "the remote resource is already bound to a session"
+                ) from exc
+            connection.execute(
+                """INSERT INTO reservations(
+                       id, session_id, intent_id, state, created_at, updated_at
+                   ) VALUES (?, ?, ?, 'bound', ?, ?)""",
+                (str(uuid.uuid4()), session_id, str(uuid.uuid4()), timestamp, timestamp),
+            )
+        return session_id
 
     # --------------------------------------------------------------- commands
 
@@ -548,7 +675,8 @@ class Store:
             cursor = connection.execute(
                 """UPDATE sessions
                    SET remote_id = ?, state = ?, hourly_rate = ?, currency = ?,
-                       storage_size_gb = ?, connection_json = ?, updated_at = ?
+                       storage_size_gb = ?, connection_json = ?,
+                       ttl_started_at = COALESCE(ttl_started_at, ?), updated_at = ?
                    WHERE id = ? AND remote_id IS NULL""",
                 (
                     remote_id,
@@ -557,6 +685,7 @@ class Store:
                     currency,
                     storage_size_gb,
                     _dump(connection_info) if connection_info is not None else None,
+                    timestamp,
                     timestamp,
                     session_id,
                 ),
@@ -642,14 +771,15 @@ class Store:
         with self._transaction() as connection:
             cursor = connection.execute(
                 """UPDATE sessions
-                   SET state = 'running', connection_json = ?, updated_at = ?
+                   SET state = 'running', connection_json = ?,
+                       ttl_started_at = ?, updated_at = ?
                    WHERE id = ? AND state = 'starting'
                      AND NOT EXISTS (
                          SELECT 1 FROM shutdowns d
                          WHERE d.session_id = sessions.id
                            AND d.state NOT IN ('completed','cancelled')
                      )""",
-                (_dump(connection_info), timestamp, session_id),
+                (_dump(connection_info), timestamp, timestamp, session_id),
             )
             return cursor.rowcount == 1
 
@@ -703,12 +833,17 @@ class Store:
         timestamp = now or self.now()
         with self._transaction() as connection:
             session = connection.execute(
-                "SELECT remote_id FROM sessions WHERE id = ?", (session_id,)
+                "SELECT remote_id, state FROM sessions WHERE id = ?", (session_id,)
             ).fetchone()
             if session is None:
                 raise StateConflict("session does not exist")
             if session["remote_id"] is not None:
                 raise StateConflict("cannot abandon a session with a remote resource")
+            if session["state"] == "create_uncertain":
+                raise StateConflict(
+                    "create outcome is uncertain; use reconcile or resolve-create "
+                    "instead of abandon"
+                )
             active = connection.execute(
                 """SELECT 1 FROM shutdowns WHERE session_id = ?
                    AND state NOT IN ('completed','cancelled') LIMIT 1""",
@@ -856,12 +991,21 @@ class Store:
             (timestamp, timestamp, session_id),
         )
 
-    def expire_ttl(self, *, now: str | None = None) -> list[str]:
+    def expire_ttl(self, *, force: bool = False, now: str | None = None) -> list[str]:
+        """Request shutdowns for bound sessions whose TTL window has elapsed.
+
+        The TTL window is a usage window: the clock starts when the session
+        becomes ready, so queue and provisioning time do not consume it. The
+        fallback clock is the moment the provider resource was bound (billing
+        start), so a session that never becomes ready still expires instead of
+        running forever.
+        """
         timestamp = now or self.now()
         created: list[str] = []
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT s.id, s.created_at, s.ttl_seconds FROM sessions s
+                """SELECT s.id, s.created_at, s.ttl_seconds, s.ttl_started_at
+                   FROM sessions s
                    WHERE s.state IN ('starting','running','needs_attention')
                      AND s.remote_id IS NOT NULL
                      AND s.ttl_seconds > 0
@@ -872,17 +1016,88 @@ class Store:
                      )"""
             ).fetchall()
         for row in rows:
-            deadline = _parse(row["created_at"]) + timedelta(seconds=int(row["ttl_seconds"]))
+            clock_start = row["ttl_started_at"] or row["created_at"]
+            deadline = _parse(clock_start) + timedelta(seconds=int(row["ttl_seconds"]))
             if deadline <= _parse(timestamp):
                 try:
                     created.append(
                         self.request_shutdown(
-                            row["id"], reason="ttl", force=False, forced_by=None, now=timestamp
+                            row["id"],
+                            reason="ttl",
+                            force=force,
+                            forced_by="ttl" if force else None,
+                            now=timestamp,
                         )
                     )
                 except StateConflict:
                     continue
         return created
+
+    def expire_unbound_ttl(self, *, now: str | None = None) -> list[str]:
+        """Abandon reserved sessions whose TTL elapsed before any remote resource.
+
+        A session that never bound a remote resource still holds a reservation
+        against the global cap; without this sweep a stuck launch can block
+        every later launch forever. Sessions whose create outcome is uncertain
+        are never abandoned here: a real provider resource may exist, and
+        reconciliation owns those.
+        """
+        timestamp = now or self.now()
+        expired: list[str] = []
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT s.id, s.created_at, s.ttl_seconds FROM sessions s
+                   WHERE s.state IN ('reserved','creating','create_uncertain')
+                     AND s.remote_id IS NULL
+                     AND s.ttl_seconds > 0
+                     AND NOT EXISTS (
+                         SELECT 1 FROM shutdowns d
+                         WHERE d.session_id = s.id
+                           AND d.state NOT IN ('completed','cancelled')
+                     )"""
+            ).fetchall()
+        for row in rows:
+            deadline = _parse(row["created_at"]) + timedelta(seconds=int(row["ttl_seconds"]))
+            if deadline > _parse(timestamp):
+                continue
+            try:
+                self.abandon_session(row["id"], now=timestamp)
+            except StateConflict:
+                # A create may be in flight or uncertain; keep the reservation
+                # and let reconciliation or an operator resolve it.
+                continue
+            expired.append(row["id"])
+        return expired
+
+    def release_stale_claims(self, *, now: str | None = None) -> int:
+        """Release claims left behind by a dead worker.
+
+        The worker lock guarantees one worker per database, so every claim
+        still present at worker startup belongs to a process that died. The
+        claim is released without touching the command or shutdown state:
+        the worker re-derives the next step idempotently (a launch whose
+        create was attempted re-enters reconciliation).
+        """
+        timestamp = now or self.now()
+        released = 0
+        with self._transaction() as connection:
+            cursor = connection.execute(
+                """UPDATE commands
+                   SET state = 'pending', claim_owner = NULL, claim_token = NULL,
+                       claim_until = NULL, updated_at = ?
+                   WHERE state = 'claimed'""",
+                (timestamp,),
+            )
+            released += max(0, cursor.rowcount)
+            cursor = connection.execute(
+                """UPDATE shutdowns
+                   SET claim_owner = NULL, claim_token = NULL,
+                       claim_until = NULL, updated_at = ?
+                   WHERE claim_token IS NOT NULL""",
+                (timestamp,),
+            )
+            released += max(0, cursor.rowcount)
+        return released
 
     # --------------------------------------------------------------- shutdowns
 
@@ -1211,6 +1426,45 @@ class Store:
                 (state, evidence[:1000], shutdown_id, storage_id),
             )
 
+    def confirm_inventory(
+        self, shutdown_id: str, *, note: str, now: str | None = None
+    ) -> None:
+        """Owner override: accept the persisted inventory as final.
+
+        The automatic inventory step stays fail-closed: an empty or partial
+        inventory blocks deletion because unaccounted storage would keep
+        billing after the VM dies. When the owner has checked the provider
+        directly and the persisted inventory is all there is, this records
+        that decision durably and lets the shutdown proceed.
+        """
+        timestamp = now or self.now()
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT state FROM shutdowns WHERE id = ?", (shutdown_id,)
+            ).fetchone()
+            if row is None:
+                raise StateConflict("shutdown does not exist")
+            if row["state"] in _TERMINAL_SHUTDOWN_STATES:
+                raise StateConflict("shutdown is already finished")
+            connection.execute(
+                """UPDATE shutdown_storage
+                   SET inventory_complete = 1,
+                       inventory_note = COALESCE(?, inventory_note)
+                   WHERE shutdown_id = ? AND inventory_complete = 0""",
+                (note[:1000] or None, shutdown_id),
+            )
+            count = connection.execute(
+                "SELECT COUNT(*) FROM shutdown_storage WHERE shutdown_id = ?",
+                (shutdown_id,),
+            ).fetchone()[0]
+            connection.execute(
+                """UPDATE shutdowns
+                   SET inventory_complete = 1, inventory_expected = ?,
+                       inventory_captured_at = ?, updated_at = ?
+                   WHERE id = ?""",
+                (count, timestamp, timestamp, shutdown_id),
+            )
+
     # --------------------------------------------------------------- events
 
     def add_event(
@@ -1229,18 +1483,42 @@ class Store:
             )
 
     def list_events(
-        self, *, session_id: str | None = None, limit: int = 200
+        self,
+        *,
+        session_id: str | None = None,
+        limit: int = 200,
+        after_id: int | None = None,
     ) -> list[dict[str, Any]]:
+        """Return events newest-first, or ascending after a cursor.
+
+        ``after_id`` is the polling cursor for clients: it returns the events
+        that happened after the given id, oldest first, so a client can follow
+        state changes durably and replay what it missed while disconnected.
+        """
+        cap = max(1, min(limit, 1000))
         with self._connect() as connection:
+            if after_id is not None:
+                if session_id is None:
+                    rows = connection.execute(
+                        "SELECT * FROM events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                        (after_id, cap),
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        """SELECT * FROM events WHERE id > ? AND session_id = ?
+                           ORDER BY id ASC LIMIT ?""",
+                        (after_id, session_id, cap),
+                    ).fetchall()
+                return [_row(row) for row in rows]
             if session_id is None:
                 rows = connection.execute(
                     "SELECT * FROM events ORDER BY id DESC LIMIT ?",
-                    (max(1, min(limit, 1000)),),
+                    (cap,),
                 ).fetchall()
             else:
                 rows = connection.execute(
                     "SELECT * FROM events WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-                    (session_id, max(1, min(limit, 1000))),
+                    (session_id, cap),
                 ).fetchall()
             return [_row(row) for row in rows]
 
@@ -1270,6 +1548,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     currency TEXT,
     storage_size_gb INTEGER CHECK (storage_size_gb IS NULL OR storage_size_gb > 0),
     ttl_seconds INTEGER NOT NULL DEFAULT 0 CHECK (ttl_seconds >= 0),
+    ttl_started_at TEXT,
     connection_json TEXT,
     failure_reason TEXT,
     safe_to_delete_at TEXT,
