@@ -79,15 +79,18 @@ gpu-lease capacity --workload <workload-id>
 
 ## Container build
 
-The control-plane image installs the desktop and app plugin wheels:
+The control-plane image installs the desktop and app plugin wheels. Pack them
+from the sibling checkouts, then let Compose build the image:
 
 ```sh
-./scripts/build-image.sh
+./scripts/build-wheels.sh
+cd /path/to/home_server_stacks/stacks/gpu-lease && docker compose up -d --build
 ```
 
-The script builds `desktop-provision` and `desktop-app-recipes` from sibling
-checkouts, then builds `gpu-lease:local`. The wheels are build artifacts and are
-not committed.
+`build-wheels.sh` builds `desktop-provision` and `desktop-app-recipes` into
+`wheels/`, which the Dockerfile bakes in. The wheels are build artifacts and are
+not committed — regenerate them whenever either sibling changes. The stack's
+`deploy.sh` runs both steps for you.
 
 ## API
 
