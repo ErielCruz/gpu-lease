@@ -12,6 +12,7 @@ installs the workflow environment over SSH once the session reaches ``running``.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Mapping
@@ -71,8 +72,10 @@ if [ "$(id -u)" -eq 0 ]; then
             useradd -m -s /bin/bash "$STUDIO_JOB_USER"
     fi
     JOB_OWNER="$STUDIO_JOB_USER"
+    STUDIO_PRIVILEGE="runuser"
 else
     JOB_OWNER="$(id -un)"
+    STUDIO_PRIVILEGE="direct"
 fi
 sudo -n mkdir -p "$STUDIO_JOB_ROOT"
 sudo -n chown "$JOB_OWNER:$JOB_OWNER" "$STUDIO_JOB_ROOT"
@@ -83,6 +86,8 @@ sudo -n mkdir -p /workspace
 sudo -n chown "$(id -un):$(id -gn)" /workspace 2>/dev/null || true
 
 # --- base venv; the client installs workflow environments into it ------
+# Owned by the unprivileged job owner and owner-only, so the client installs and
+# runs the workflow environment as that user, never as root.
 if [ ! -x "$STUDIO_VENV/bin/python" ]; then
     if python3 -c 'import torch' >/dev/null 2>&1; then
         sudo -n python3 -m venv --system-site-packages "$STUDIO_VENV"
@@ -90,18 +95,32 @@ if [ ! -x "$STUDIO_VENV/bin/python" ]; then
         sudo -n python3 -m venv "$STUDIO_VENV"
     fi
 fi
-sudo -n chown -R root:root "$STUDIO_VENV"
-sudo -n chmod -R a+rX "$STUDIO_VENV"
+sudo -n chown -R "$JOB_OWNER":"$JOB_OWNER" "$STUDIO_VENV"
+sudo -n chmod -R u+rwX,go-rwx "$STUDIO_VENV"
 "$STUDIO_VENV/bin/python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'
+echo "STUDIO_OWNER=$JOB_OWNER"
+echo "STUDIO_PRIVILEGE=$STUDIO_PRIVILEGE"
 echo "studio-gpu machine ready"
 """
 
 READINESS = """\
 command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null
+if [ "$(id -u)" -eq 0 ]; then STUDIO_OWNER="$STUDIO_JOB_USER"; else STUDIO_OWNER="$(id -un)"; fi
 test -d "$STUDIO_JOB_ROOT"
 test -x "$STUDIO_VENV/bin/python"
-runuser -u "$STUDIO_JOB_USER" -- test -w "$STUDIO_JOB_ROOT" || test -w "$STUDIO_JOB_ROOT"
+runuser -u "$STUDIO_OWNER" -- test -w "$STUDIO_VENV" 2>/dev/null || test -w "$STUDIO_VENV"
+runuser -u "$STUDIO_OWNER" -- test -w "$STUDIO_JOB_ROOT" 2>/dev/null || test -w "$STUDIO_JOB_ROOT"
 """
+
+
+def _marker(stdout: str, key: str) -> str:
+    """Return the value of a ``KEY=value`` line the bootstrap printed."""
+    prefix = f"{key}="
+    for line in (stdout or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith(prefix):
+            return stripped[len(prefix):].strip()
+    return ""
 
 
 @dataclass(frozen=True)
@@ -126,8 +145,12 @@ class StudioGpuSettings:
             return None
 
         job_user = (env.get("GPU_LEASE_STUDIO_JOB_USER") or DEFAULT_JOB_USER).strip()
-        if not job_user.replace("_", "").isalnum() or job_user[0].isdigit():
-            raise ValueError("GPU_LEASE_STUDIO_JOB_USER must be a simple user name")
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", job_user):
+            raise ValueError(
+                "GPU_LEASE_STUDIO_JOB_USER must be a lower-case Unix user name"
+            )
+        if job_user in {"root", "0"}:
+            raise ValueError("GPU_LEASE_STUDIO_JOB_USER must not be root")
         job_root = (env.get("GPU_LEASE_STUDIO_JOB_ROOT") or DEFAULT_JOB_ROOT).strip()
         venv = (env.get("GPU_LEASE_STUDIO_VENV") or DEFAULT_VENV).strip()
         for label, value in (
@@ -204,15 +227,24 @@ class StudioGpuWorkload:
     def provision(
         self, ctx: ProvisionContext, transport: RemoteTransport
     ) -> dict[str, Any]:
-        require_ok(
+        result = require_ok(
             transport.run_script(BOOTSTRAP, timeout=900, env=self._env()),
             action="studio GPU machine readiness",
         )
+        owner = _marker(result.stdout, "STUDIO_OWNER")
+        privilege = _marker(result.stdout, "STUDIO_PRIVILEGE")
+        if not owner or privilege not in {"direct", "runuser"}:
+            raise ValueError(
+                "studio-gpu bootstrap did not report the effective owner/privilege"
+            )
         return {
             "kind": "studio-gpu",
-            "job_user": self.settings.job_user,
-            "job_root": self.settings.job_root,
+            "owner": owner,
+            "venv": self.settings.venv,
             "python": f"{self.settings.venv}/bin/python",
+            "job_root": self.settings.job_root,
+            "privilege": privilege,
+            "layout_version": 1,
         }
 
     def readiness(self, ctx: SessionContext, transport: RemoteTransport) -> bool:
