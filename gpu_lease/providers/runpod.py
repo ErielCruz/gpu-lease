@@ -610,6 +610,7 @@ class RunpodProvider(JsonApiClient):
                     port=port,
                     username=username,
                     ready=(raw_status == "RUNNING"),
+                    host_key_alias=f"runpod-{payload['id']}",
                 )
         try:
             hourly_rate = float(payload["cost"]) if payload.get("cost") is not None else None
