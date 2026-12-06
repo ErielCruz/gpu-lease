@@ -54,12 +54,13 @@ done
 
 # --- base packages ----------------------------------------------------
 # Generic tools any workflow environment needs (git to fetch sources, curl to
-# download assets, a Python venv/pip to install into). Workflow-specific
-# packages are the client's concern.
+# download assets, a Python venv/pip to install into, exiftool to copy camera
+# and lens EXIF onto denoise DNGs). Workflow-specific packages are the client's
+# concern.
 if command -v apt-get >/dev/null 2>&1; then
     sudo -n apt-get update -qq
     sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \\
-        git curl ca-certificates python3-venv python3-pip
+        git curl ca-certificates python3-venv python3-pip libimage-exiftool-perl
 fi
 
 # --- job user and job root --------------------------------------------
