@@ -41,6 +41,13 @@ _logger = logging.getLogger(__name__)
 
 TransportFactory = Callable[[str, Mapping[str, Any], Any], Any]
 
+# The cheapest candidate is the preferred GPU (the RTX A4000 on Hyperstack). A
+# transient stock refusal there is retried with these delays before falling back
+# to a pricier GPU, so an intermittent "Not Enough Stock" does not immediately
+# promote the A6000 or L4. The delays are short and bounded; the count is the
+# length of the schedule.
+CREATE_RETRY_DELAYS = (20, 30, 35, 45, 60)
+
 
 class KernelError(RuntimeError):
     pass
@@ -578,10 +585,22 @@ class Kernel:
             self._fail_launch(claim, "launch command has no candidates")
             return
 
+        retries = dict(payload.get("candidate_retries") or {})
+        exhausted = set(payload.get("exhausted_candidates") or [])
         errors: list[str] = []
         skip_providers: set[str] = set()
-        for candidate in candidates:
-            if candidate.provider_kind in skip_providers:
+        for index, candidate in enumerate(candidates):
+            key = f"{candidate.provider_kind}/{candidate.gpu_model}"
+            if candidate.provider_kind in skip_providers or key in exhausted:
+                continue
+            if index == 0 and retries.get(key, 0) >= len(CREATE_RETRY_DELAYS):
+                # The preferred candidate has used its retry budget; stop trying
+                # it and fall through to the next (pricier) candidate.
+                exhausted.add(key)
+                payload["exhausted_candidates"] = sorted(exhausted)
+                self.store.update_command_payload(
+                    claim.command_id, claim.claim_token, payload, now=self._now()
+                )
                 continue
             provider = self.providers.get(candidate.provider_kind)
             if provider is None:
@@ -645,12 +664,50 @@ class Kernel:
                 self.store.update_command_payload(
                     claim.command_id, claim.claim_token, payload, now=self._now()
                 )
-                if exc.kind in {
+                hard_failure = exc.kind in {
                     ProviderErrorKind.AUTHENTICATION,
                     ProviderErrorKind.AUTHORIZATION,
                     ProviderErrorKind.BILLING,
                     ProviderErrorKind.INVALID_REQUEST,
-                }:
+                }
+                # Retry the preferred (first, cheapest) candidate a few times
+                # before falling back to a pricier GPU, so a transient stock
+                # refusal does not immediately promote the next GPU.
+                if (
+                    index == 0
+                    and exc.retryable
+                    and not hard_failure
+                    and retries.get(key, 0) < len(CREATE_RETRY_DELAYS)
+                ):
+                    retries[key] = retries.get(key, 0) + 1
+                    payload["candidate_retries"] = retries
+                    self.store.update_command_payload(
+                        claim.command_id, claim.claim_token, payload, now=self._now()
+                    )
+                    delay = CREATE_RETRY_DELAYS[retries[key] - 1]
+                    self.store.add_event(
+                        session_id=claim.session_id,
+                        kind="create_retry",
+                        detail=(
+                            f"{key} retry {retries[key]}/{len(CREATE_RETRY_DELAYS)} "
+                            f"in {delay}s: {exc}"
+                        ),
+                        now=self._now(),
+                    )
+                    self.store.finish_command(
+                        claim.command_id,
+                        claim.claim_token,
+                        outcome="pending",
+                        next_at=_after(self._now(), delay),
+                        now=self._now(),
+                    )
+                    return
+                exhausted.add(key)
+                payload["exhausted_candidates"] = sorted(exhausted)
+                self.store.update_command_payload(
+                    claim.command_id, claim.claim_token, payload, now=self._now()
+                )
+                if hard_failure:
                     # A bad credential, billing problem, or rejected request
                     # will not improve on another candidate from the same
                     # provider. Skip the provider's remaining candidates and

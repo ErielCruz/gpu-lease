@@ -282,7 +282,7 @@ class KernelTests(unittest.TestCase):
                 from gpu_lease.providers.base import ProviderError, ProviderErrorKind
 
                 raise ProviderError(
-                    ProviderErrorKind.CAPACITY, "no capacity", retryable=True
+                    ProviderErrorKind.CAPACITY, "no capacity", retryable=False
                 )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -298,6 +298,68 @@ class KernelTests(unittest.TestCase):
                     (intent.session_id,),
                 ).fetchone()
             self.assertEqual(row["state"], "released")
+
+    def test_preferred_candidate_is_retried_before_falling_back(self) -> None:
+        from datetime import datetime, timedelta
+
+        from gpu_lease.kernel import CREATE_RETRY_DELAYS
+        from gpu_lease.providers.base import (
+            CapacityItem,
+            ProviderError,
+            ProviderErrorKind,
+        )
+
+        class TwoGpuProvider(FakeProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.a4000_attempts = 0
+
+            def capacity(self):
+                return [
+                    CapacityItem(
+                        gpu_model="RTX A4000", available=True, availability="1",
+                        hourly_rate=0.15, currency="USD", provider_model_id="a4000",
+                    ),
+                    CapacityItem(
+                        gpu_model="RTX A6000", available=True, availability="1",
+                        hourly_rate=0.50, currency="USD", provider_model_id="a6000",
+                    ),
+                ]
+
+            def create(self, spec, *, idempotency_key=None):
+                if spec.gpu_model == "RTX A4000":
+                    self.a4000_attempts += 1
+                    raise ProviderError(
+                        ProviderErrorKind.CAPACITY, "not enough stock", retryable=True
+                    )
+                return super().create(spec, idempotency_key=idempotency_key)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            provider = TwoGpuProvider()
+            store, kernel = make_kernel(root, provider, FakeWorkload())
+            clock = {"now": "2026-12-07T00:00:00+00:00"}
+            kernel._now = lambda: clock["now"]  # type: ignore[method-assign]
+            intent = launch(kernel)
+
+            # The preferred (cheapest) A4000 is retried, not abandoned on a
+            # transient stock refusal.
+            kernel.run_once()
+            self.assertEqual(store.get_session(intent.session_id)["state"], "reserved")
+
+            # Let every retry delay elapse; the A4000 is tried, then exhausted,
+            # and only then does the launch fall back to the A6000.
+            for _ in range(len(CREATE_RETRY_DELAYS) + 3):
+                clock["now"] = (
+                    datetime.fromisoformat(clock["now"]) + timedelta(seconds=120)
+                ).isoformat()
+                kernel.run_once()
+                if store.get_session(intent.session_id)["state"] == "running":
+                    break
+
+            self.assertEqual(provider.a4000_attempts, len(CREATE_RETRY_DELAYS))
+            self.assertEqual(store.get_session(intent.session_id)["state"], "running")
+            self.assertEqual(provider.created[-1].gpu_model, "RTX A6000")
 
     def test_replay_of_released_intent_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
