@@ -17,6 +17,32 @@ It does **not** own desktops or applications. A desktop (X11, Sunshine,
 Tailscale) belongs in `desktop-provision`; app install/launch recipes belong in
 `desktop-app-recipes`.
 
+## Features
+
+- Provider adapters for Hyperstack, Runpod and OpenRelay; configure only the
+  providers you use. Capacity queries filter available, supported GPUs and
+  sort comparable offers by price.
+- The current GPU allowlist is Hyperstack RTX A4000 (NORWAY-1) and RTX A6000
+  (CANADA-1), Runpod RTX 2000 Ada, RTX 4000 Ada and L4, and OpenRelay L4.
+  Availability and prices depend on the provider; other models are not supported.
+- Session reservation, configurable concurrency cap, idempotent launch
+  intents, resource adoption, and reconciliation of uncertain creates.
+- SSH host-key enrollment and pinning, workload provisioning and readiness
+  checks; the built-in `studio-gpu` prepares a GPU job machine. Additional
+  trusted workload packages can register via Python entry points.
+- Renewable time-limited leases, persistent session state and events in SQLite,
+  restart recovery, and a worker lock for one worker per data directory.
+- Explicit workspace safety checks, storage inventory and confirmation,
+  shutdown cancellation, provider deletion and absence checks. TTL expiry
+  uses the same safety gate unless explicitly configured otherwise.
+- CLI and bearer-token HTTP API, health endpoint, optional OpenAPI docs and
+  configurable CORS. Bind defaults to loopback; a Tailscale address is also
+  supported.
+
+These features have different provider coverage and operational limits; see
+[setup](docs/SETUP.md) and lifecycle notes below. Provider-side billing and
+remaining resources should always be checked after a test.
+
 ## Status
 
 The v1 control plane is implemented and live-verified on Hyperstack. Historical
@@ -30,25 +56,14 @@ SQLite.
 
 ## Quick start
 
-```sh
-python3 -m virtualenv .venv
-.venv/bin/pip install -e '.[test]'
+See the [installation and provider setup guide](docs/SETUP.md) for a fresh
+clone, Hyperstack and Runpod prerequisites, and a first session. Python 3.12,
+OpenSSH and network access to the selected provider are required. The built-in
+`studio-gpu` workload needs no sibling repositories.
 
-cp .env.example .env
-# Edit .env, then load it in your shell:
-set -a; . ./.env; set +a
-
-# Read-only capacity probe for an installed workload.
-.venv/bin/gpu-lease capacity --workload <workload-id>
-
-# Run API + worker.
-.venv/bin/gpu-lease serve
-```
-
-The API is at `http://127.0.0.1:8090`. It requires
+The API defaults to `http://127.0.0.1:8090` and requires
 `Authorization: Bearer $GPU_LEASE_API_TOKEN`. OpenAPI is disabled by default;
-set `GPU_LEASE_ENABLE_DOCS=1` to expose `/docs` and `/openapi.json` on a trusted
-network.
+set `GPU_LEASE_ENABLE_DOCS=1` to expose `/docs` on a trusted network.
 
 ## Workloads
 
@@ -74,7 +89,7 @@ The returned workload exposes `name`, GPU/image/volume policy, `provision`,
 `readiness`, and the shutdown safety gate. A broken plugin is logged and
 skipped; a missing plugin does not stop the control plane.
 
-Install the desktop and app packages in the same environment as GPU Lease:
+To add the optional desktop and app workloads, obtain those separate projects and install them in the same environment:
 
 ```sh
 pip install -e ../desktop-provision
@@ -84,18 +99,14 @@ gpu-lease capacity --workload <workload-id>
 
 ## Container build
 
-The control-plane image installs the desktop and app plugin wheels. Pack them
-from the sibling checkouts, then let Compose build the image:
-
-```sh
-./scripts/build-wheels.sh
-cd /path/to/home_server_stacks/stacks/gpu-lease && docker compose up -d --build
-```
-
-`build-wheels.sh` builds `desktop-provision` and `desktop-app-recipes` into
-`wheels/`, which the Dockerfile bakes in. The wheels are build artifacts and are
-not committed — regenerate them whenever either sibling changes. The stack's
-`deploy.sh` runs both steps for you.
+`docker build -t gpu-lease .` builds the standalone service. Optional plugin
+wheels placed in `wheels/` before the build are installed too. The
+`scripts/build-wheels.sh` helper assumes sibling `desktop-provision` and
+`desktop-app-recipes` checkouts; they are not required for `studio-gpu`.
+Mount persistent data and the SSH key into the container, supply an environment
+file, and publish port 8090 only on a trusted interface. The container runs as
+root unless the operator supplies `--user`; mounted files must be accessible to
+that user. The included systemd unit is an example and must be customized.
 
 ## API
 

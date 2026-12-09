@@ -1,6 +1,11 @@
-.venv
-.git
-__pycache__
-*.pyc
-tests
-docs
+**
+!pyproject.toml
+!README.md
+!LICENSE
+!gpu_lease/
+!gpu_lease/**
+!wheels/
+!wheels/*.whl
+
+**/__pycache__
+**/*.pyc
