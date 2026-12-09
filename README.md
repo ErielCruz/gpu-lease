@@ -99,8 +99,16 @@ gpu-lease capacity --workload <workload-id>
 
 ## Container build
 
-`docker build -t gpu-lease .` builds the standalone service. Optional plugin
-wheels placed in `wheels/` before the build are installed too. The
+Anyone with access to the repository can build the standalone image locally;
+the GitHub container package is not required:
+
+```sh
+git clone https://github.com/ErielCruz/gpu-lease.git
+cd gpu-lease
+docker build -t gpu-lease .
+```
+
+Optional plugin wheels placed in `wheels/` before the build are installed too. The
 `scripts/build-wheels.sh` helper assumes sibling `desktop-provision` and
 `desktop-app-recipes` checkouts; they are not required for `studio-gpu`.
 Mount persistent data and the SSH key into the container, supply an environment
