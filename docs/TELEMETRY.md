@@ -14,8 +14,8 @@ lease renewal, mark-safe, shutdown, storage inventory, deletion, TTL, and stale
 claim recovery. Examples: `session_reserved`, `launch_succeeded`,
 `launch_failed`, `launch_retry`, `launch_uncertain`, `session_adopted`,
 `provisioned`, `provision_failed`, `lease_renewed`, `safe_to_delete_marked`,
-`shutdown_requested`, `shutdown_completed`, `shutdown_uncertain`,
-`storage_inventory`, `ttl_shutdown_requested`.
+`shutdown_requested`, `shutdown_request_repeated`, `shutdown_completed`,
+`shutdown_uncertain`, `storage_inventory`, `ttl_shutdown_requested`.
 
 ### Data allowlist
 

@@ -478,6 +478,7 @@ class Kernel:
         forced_by: str | None,
     ) -> str:
         session = self.store.get_session(session_id)
+        existing = self.store.get_active_shutdown_for_session(session_id)
         shutdown_id = self.store.request_shutdown(
             session_id,
             reason=reason,
@@ -487,10 +488,10 @@ class Kernel:
         )
         self._event(
             session_id,
-            "shutdown_requested",
-            "shutdown requested",
+            "shutdown_requested" if existing is None else "shutdown_request_repeated",
+            "shutdown requested" if existing is None else "shutdown already in progress",
             phase="shutdown",
-            outcome="requested",
+            outcome="requested" if existing is None else "already_requested",
             reason_code=reason,
             force=force,
             state=session["state"] if session else None,
@@ -1612,9 +1613,6 @@ class Kernel:
                 ),
                 lifetime_seconds=_seconds_since(
                     session.get("created_at"), self._now()
-                ),
-                provision_seconds=_seconds_since(
-                    session.get("created_at"), session.get("ttl_started_at")
                 ),
                 shutdown_seconds=_seconds_since(
                     shutdown.get("created_at"), self._now()

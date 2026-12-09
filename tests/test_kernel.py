@@ -80,6 +80,9 @@ class KernelTests(unittest.TestCase):
             kernel.request_shutdown(
                 intent.session_id, reason="owner", force=False, forced_by=None
             )
+            kernel.request_shutdown(
+                intent.session_id, reason="idle_default", force=False, forced_by=None
+            )
             kernel.run_once()
             shutdown = store.get_shutdown_for_session(intent.session_id)
             self.assertEqual(shutdown["state"], "awaiting_safety")
@@ -106,6 +109,7 @@ class KernelTests(unittest.TestCase):
                 "launch_succeeded",
                 "provisioned",
                 "shutdown_requested",
+                "shutdown_request_repeated",
                 "safe_to_delete_marked",
                 "shutdown_completed",
             ):
@@ -123,6 +127,7 @@ class KernelTests(unittest.TestCase):
             self.assertIs(completed["data"]["absence_confirmed"], True)
             self.assertIs(completed["data"]["storage_deleted"], True)
             self.assertIn("lifetime_seconds", completed["data"])
+            self.assertNotIn("provision_seconds", completed["data"])
 
     def test_legacy_workload_name_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
