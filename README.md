@@ -45,9 +45,8 @@ remaining resources should always be checked after a test.
 
 ## Status
 
-The v1 control plane is implemented and live-verified on Hyperstack. Historical
-design and acceptance records are kept in the private archive repository, not in
-this public control-plane repository.
+The v1 control plane is implemented and has been live-verified on Hyperstack.
+Runpod support has not yet been live-verified.
 
 ## Language
 
