@@ -7,6 +7,8 @@ fencing; it never performs provider or SSH I/O inside a transaction.
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -17,12 +19,112 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from gpu_lease.models import LaunchCandidate, LaunchIntent
 
-SCHEMA_VERSION = 2
+# V1 is the first released database schema. Pre-V1 databases are not migrated;
+# back them up and reinitialize (or baseline a schema-identical database with
+# PRAGMA user_version = 1) before upgrading.
+SCHEMA_VERSION = 1
 _ACTIVE_RESERVATION_STATES = ("reserved", "create_uncertain", "bound")
 _TERMINAL_SHUTDOWN_STATES = ("completed", "cancelled")
 TERMINAL_SESSION_STATES = ("failed", "deleted")
 USED_INTENT_MESSAGE = (
     "launch intent was already used and released; issue a new intent_id"
+)
+
+# Structured event data is deliberately allowlisted. Events are for local
+# analysis only; never add user purpose, provider resource IDs, hosts, paths,
+# credentials, notes, or free-form error messages.
+EVENT_DATA_KEYS = frozenset(
+    {
+        "provider",
+        "workload",
+        "gpu_model",
+        "currency",
+        "privilege",
+        "state",
+        "phase",
+        "outcome",
+        "command_kind",
+        "error_type",
+        "reason_code",
+        "hourly_rate",
+        "storage_gb",
+        "ttl_seconds",
+        "layout_version",
+        "attempt",
+        "attempt_limit",
+        "retry_delay_seconds",
+        "duration_seconds",
+        "lifetime_seconds",
+        "session_age_seconds",
+        "launch_seconds",
+        "provision_seconds",
+        "shutdown_seconds",
+        "storage_count",
+        "deleted_with_pod_count",
+        "independent_deleted_count",
+        "command_count",
+        "force",
+        "safety_ok",
+        "inventory_complete",
+        "storage_deleted",
+        "absence_confirmed",
+        "ready",
+        "lease_expires_at",
+    }
+)
+_EVENT_BOOL_KEYS = frozenset(
+    {
+        "force",
+        "safety_ok",
+        "inventory_complete",
+        "storage_deleted",
+        "absence_confirmed",
+        "ready",
+    }
+)
+_EVENT_NUMBER_KEYS = frozenset(
+    {
+        "hourly_rate",
+        "storage_gb",
+        "ttl_seconds",
+        "layout_version",
+        "attempt",
+        "attempt_limit",
+        "retry_delay_seconds",
+        "duration_seconds",
+        "lifetime_seconds",
+        "session_age_seconds",
+        "launch_seconds",
+        "provision_seconds",
+        "shutdown_seconds",
+        "storage_count",
+        "deleted_with_pod_count",
+        "independent_deleted_count",
+        "command_count",
+    }
+)
+_EVENT_STRING = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
+_EVENT_HARDWARE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+/-]{0,63}")
+_EVENT_ERROR_TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_EVENT_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T[0-9:.+-]{1,40}")
+_EVENT_REASON_CODES = frozenset(
+    {
+        "owner_request",
+        "editor_idle_timeout",
+        "idle_default",
+        "max_session_lifetime",
+        "pipeline_idle",
+        "pipeline_provision_failed",
+        "pipeline_setup_needs_attention",
+        "pipeline_stopped",
+        "scheduled",
+        "ttl",
+        "capacity",
+        "test",
+        "manual",
+        "owner_cancel",
+        "other",
+    }
 )
 
 
@@ -92,15 +194,6 @@ class Store:
                 raise StoreError(
                     f"database schema {version} is newer than supported {SCHEMA_VERSION}"
                 )
-            if version < 2:
-                columns = {
-                    row["name"]
-                    for row in connection.execute("PRAGMA table_info(sessions)")
-                }
-                if "ttl_started_at" not in columns:
-                    connection.execute(
-                        "ALTER TABLE sessions ADD COLUMN ttl_started_at TEXT"
-                    )
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager
@@ -1473,14 +1566,31 @@ class Store:
         session_id: str | None,
         kind: str,
         detail: str,
+        data: Mapping[str, Any] | None = None,
         now: str | None = None,
     ) -> None:
         timestamp = now or self.now()
+        safe_data = _safe_event_data(data)
         with self._transaction() as connection:
             connection.execute(
-                "INSERT INTO events(session_id, kind, detail, created_at) VALUES (?, ?, ?, ?)",
-                (session_id, kind[:80], detail[:2000], timestamp),
+                """INSERT INTO events(session_id, kind, detail, data, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (session_id, kind[:80], detail[:2000], _dump(safe_data), timestamp),
             )
+
+    def prune_events(self, *, retention_days: int, now: str | None = None) -> int:
+        """Delete telemetry older than the retention window; 0 disables pruning."""
+        if retention_days <= 0:
+            return 0
+        timestamp = now or self.now()
+        cutoff = (
+            datetime.fromisoformat(timestamp) - timedelta(days=retention_days)
+        ).isoformat(timespec="seconds")
+        with self._transaction() as connection:
+            cursor = connection.execute(
+                "DELETE FROM events WHERE created_at < ?", (cutoff,)
+            )
+            return int(cursor.rowcount)
 
     def list_events(
         self,
@@ -1509,7 +1619,7 @@ class Store:
                            ORDER BY id ASC LIMIT ?""",
                         (after_id, session_id, cap),
                     ).fetchall()
-                return [_row(row) for row in rows]
+                return [_event_row(row) for row in rows]
             if session_id is None:
                 rows = connection.execute(
                     "SELECT * FROM events ORDER BY id DESC LIMIT ?",
@@ -1520,7 +1630,7 @@ class Store:
                     "SELECT * FROM events WHERE session_id = ? ORDER BY id DESC LIMIT ?",
                     (session_id, cap),
                 ).fetchall()
-            return [_row(row) for row in rows]
+            return [_event_row(row) for row in rows]
 
 
 _SCHEMA = """
@@ -1646,14 +1756,63 @@ CREATE TABLE IF NOT EXISTS events (
     session_id TEXT,
     kind TEXT NOT NULL,
     detail TEXT NOT NULL,
+    data TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_session_idx ON events(session_id, id);
+CREATE INDEX IF NOT EXISTS events_created_idx ON events(created_at);
 """
 
 
 def _dump(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _safe_event_data(values: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Keep only allowlisted, bounded event fields; drop anything unrecognised."""
+    if not values:
+        return {}
+    safe: dict[str, Any] = {}
+    for key, value in values.items():
+        if key not in EVENT_DATA_KEYS or value is None:
+            continue
+        if key in _EVENT_BOOL_KEYS:
+            safe[key] = bool(value)
+            continue
+        if key in _EVENT_NUMBER_KEYS:
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(number):
+                continue
+            safe[key] = round(number, 3)
+            continue
+        text = str(value).strip()
+        if key == "reason_code":
+            code = text.lower()
+            safe[key] = code if code in _EVENT_REASON_CODES else "other"
+        elif key == "error_type":
+            safe[key] = text if _EVENT_ERROR_TYPE.fullmatch(text) else "Exception"
+        elif key == "gpu_model":
+            if _EVENT_HARDWARE.fullmatch(text):
+                safe[key] = text
+        elif key == "lease_expires_at":
+            if _EVENT_TIMESTAMP.fullmatch(text):
+                safe[key] = text
+        elif _EVENT_STRING.fullmatch(text):
+            safe[key] = text
+    return safe
+
+
+def _event_row(row: sqlite3.Row) -> dict[str, Any]:
+    event = _row(row)
+    try:
+        data = json.loads(event.get("data") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        data = {}
+    event["data"] = data if isinstance(data, dict) else {}
+    return event
 
 
 def _row(row: sqlite3.Row) -> dict[str, Any]:

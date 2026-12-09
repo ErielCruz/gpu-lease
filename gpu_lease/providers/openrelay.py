@@ -12,6 +12,7 @@ from gpu_lease.providers.base import (
     JsonApiClient,
     LaunchSpec,
     ProviderCapabilities,
+    ProviderCheck,
     ProviderError,
     ProviderErrorKind,
     ProviderPod,
@@ -53,6 +54,31 @@ class OpenRelayProvider(JsonApiClient):
                 "No provider-side maximum runtime was established in current API documentation.",
                 "SSH host key is not returned by the provider detail API; bridge setup must verify it separately.",
             ),
+        )
+
+    def check(self, image: str | None = None) -> ProviderCheck:
+        """Read-only API/config preflight; never creates or deletes resources."""
+        notes: list[str] = []
+        api_ok = False
+        offers = 0
+        try:
+            items = self.capacity()
+            offers = sum(1 for item in items if item.available is True)
+            api_ok = True
+        except ProviderError as exc:
+            notes.append(f"API: {exc}")
+
+        ssh_key_ok = bool(self.ssh_key_ids) and all(
+            key.strip() for key in self.ssh_key_ids
+        )
+        if not ssh_key_ok:
+            notes.append("SSH key: configure at least one OpenRelay SSH key ID")
+
+        image_ok = bool(image) if image is not None else None
+        if image is not None and not image:
+            notes.append("image: workload has no OpenRelay image")
+        return ProviderCheck(
+            self.kind, api_ok, ssh_key_ok, offers, image_ok=image_ok, notes=tuple(notes)
         )
 
     def capacity(self) -> list[CapacityItem]:

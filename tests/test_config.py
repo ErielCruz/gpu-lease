@@ -4,7 +4,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from gpu_lease.config import _validate_bind_host
+from gpu_lease.config import Settings, _validate_bind_host
 
 
 class BindHostTests(unittest.TestCase):
@@ -23,6 +23,25 @@ class BindHostTests(unittest.TestCase):
         with patch.dict(os.environ, {"GPU_LEASE_ALLOW_ANY_BIND": "1"}):
             with self.assertRaises(ValueError):
                 _validate_bind_host("0.0.0.0", {})
+
+    def test_event_retention_days_defaults_and_bounds(self) -> None:
+        self.assertEqual(Settings.from_environment({}).event_retention_days, 180)
+        self.assertEqual(
+            Settings.from_environment(
+                {"GPU_LEASE_EVENT_RETENTION_DAYS": "30"}
+            ).event_retention_days,
+            30,
+        )
+        self.assertEqual(
+            Settings.from_environment(
+                {"GPU_LEASE_EVENT_RETENTION_DAYS": "0"}
+            ).event_retention_days,
+            0,
+        )
+        with self.assertRaises(ValueError):
+            Settings.from_environment(
+                {"GPU_LEASE_EVENT_RETENTION_DAYS": "3651"}
+            )
 
 
 if __name__ == "__main__":

@@ -98,6 +98,106 @@ class WorkerLoop:
         self._stop.set()
 
 
+def run_provider_check(
+    settings: Settings,
+    *,
+    provider: str = "",
+    workload_name: str = "gpu-base",
+    as_json: bool = False,
+) -> int:
+    """Read-only provider/API preflight; never creates or deletes resources."""
+    workloads = load_workloads()
+    workload = workloads.get(workload_name)
+    if workload is None:
+        print(f"error: unknown workload: {workload_name}", file=sys.stderr)
+        return 2
+
+    connectors = settings.provider_connectors()
+    selected = [provider] if provider else sorted(connectors)
+    if not selected:
+        print("error: no providers configured", file=sys.stderr)
+        return 2
+
+    checks: list[dict[str, Any]] = []
+    all_ok = True
+    for kind in selected:
+        connector = connectors.get(kind)
+        if connector is None:
+            checks.append(
+                {
+                    "provider": kind,
+                    "ok": False,
+                    "api": False,
+                    "ssh_key": False,
+                    "image": False,
+                    "offers": 0,
+                    "private_key": False,
+                    "notes": ["provider is not configured"],
+                }
+            )
+            all_ok = False
+            continue
+        image = workload.image_for(kind)
+        try:
+            result = connector.check(image=image)
+        except Exception as exc:  # noqa: BLE001 - a check must not crash the CLI
+            checks.append(
+                {
+                    "provider": kind,
+                    "ok": False,
+                    "api": False,
+                    "ssh_key": False,
+                    "image": False,
+                    "offers": 0,
+                    "private_key": False,
+                    "notes": [f"{type(exc).__name__}: {exc}"[:300]],
+                }
+            )
+            all_ok = False
+            continue
+
+        private_key = settings.ssh_key_for(kind)
+        private_key_ok = bool(private_key and Path(private_key).is_file())
+        image_ok = result.image_ok if result.image_ok is not None else bool(image)
+        ok = result.api_ok and result.ssh_key_ok and image_ok and private_key_ok
+        notes = list(result.notes)
+        if not private_key_ok:
+            notes.append("private SSH key file is missing or unreadable")
+        if result.offers == 0:
+            notes.append("no current available offers; capacity may be exhausted")
+        checks.append(
+            {
+                "provider": kind,
+                "ok": ok,
+                "api": result.api_ok,
+                "ssh_key": result.ssh_key_ok,
+                "image": image_ok,
+                "offers": result.offers,
+                "private_key": private_key_ok,
+                "notes": notes,
+            }
+        )
+        all_ok = all_ok and ok
+
+    if as_json:
+        print(
+            json.dumps(
+                {"ok": all_ok, "workload": workload_name, "checks": checks}, indent=2
+            )
+        )
+    else:
+        for item in checks:
+            print(f"{item['provider']}: {'OK' if item['ok'] else 'FAILED'}")
+            print(f"  API:         {'ok' if item['api'] else 'failed'}")
+            print(f"  SSH key:     {'ok' if item['ssh_key'] else 'missing'}")
+            print(f"  image:       {'ok' if item['image'] else 'missing'}")
+            print(f"  offers:      {item['offers']}")
+            print(f"  private key: {'ok' if item['private_key'] else 'missing'}")
+            for note in item["notes"]:
+                print(f"  note: {note}")
+    return 0 if all_ok else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="gpu-lease", description="GPU session control plane")
     parser.add_argument("--log-level", default=None)
@@ -124,6 +224,14 @@ def main(argv: list[str] | None = None) -> int:
     capacity.add_argument("--gpu", default="auto")
     capacity.add_argument("--providers", default="")
     capacity.add_argument("--volume-gb", type=int, default=None)
+
+    check = sub.add_parser(
+        "check",
+        help="read-only check of provider API access, SSH key, image, and capacity",
+    )
+    check.add_argument("--provider", default="")
+    check.add_argument("--workload", default="gpu-base")
+    check.add_argument("--json", action="store_true")
 
     mark = sub.add_parser("mark-safe", help="mark a desktop workspace safe to delete")
     mark.add_argument("session_id")
@@ -157,6 +265,13 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     settings = Settings.from_environment()
+    if args.command == "check":
+        return run_provider_check(
+            settings,
+            provider=args.provider,
+            workload_name=args.workload,
+            as_json=args.json,
+        )
     store, kernel = build_runtime(settings)
 
     try:

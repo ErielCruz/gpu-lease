@@ -4,11 +4,11 @@ import unittest
 from typing import Mapping, Sequence
 
 from gpu_lease.models import CommandResult, ProvisionContext, SessionContext
-from gpu_lease.workloads.studio_gpu import (
+from gpu_lease.workloads.gpu_base import (
     BOOTSTRAP,
     READINESS,
-    StudioGpuSettings,
-    StudioGpuWorkload,
+    GpuBaseSettings,
+    GpuBaseWorkload,
     build,
 )
 
@@ -27,7 +27,7 @@ class FakeTransport:
         self.env.update(env or {})
         if self.fail:
             return CommandResult(1, "", "boom")
-        return CommandResult(0, "STUDIO_OWNER=worker\nSTUDIO_PRIVILEGE=runuser\n")
+        return CommandResult(0, "GPU_LEASE_OWNER=worker\nGPU_LEASE_PRIVILEGE=runuser\n")
 
     def upload(self, local_path: str, remote_path: str) -> None:
         raise AssertionError("the readiness workload uploads nothing")
@@ -44,7 +44,7 @@ def provision_ctx() -> ProvisionContext:
         id="s-1",
         provider_kind="hyperstack",
         remote_id="vm-1",
-        workload="studio-gpu",
+        workload="gpu-base",
         purpose="test",
         state="starting",
         hourly_rate=0.5,
@@ -63,7 +63,7 @@ def session_ctx(**overrides) -> SessionContext:
         id="s-1",
         provider_kind="hyperstack",
         remote_id="vm-1",
-        workload="studio-gpu",
+        workload="gpu-base",
         purpose="test",
         state="running",
         hourly_rate=0.5,
@@ -80,10 +80,10 @@ def session_ctx(**overrides) -> SessionContext:
 
 class SettingsTests(unittest.TestCase):
     def test_defaults_and_images(self) -> None:
-        settings = StudioGpuSettings.from_environment({})
+        settings = GpuBaseSettings.from_environment({})
         self.assertEqual(settings.job_user, "worker")
-        self.assertEqual(settings.job_root, "/opt/studio-jobs")
-        self.assertEqual(settings.venv, "/opt/studio-venv")
+        self.assertEqual(settings.job_root, "/srv/gpu/jobs")
+        self.assertEqual(settings.venv, "/srv/gpu/venv")
         self.assertEqual(settings.volume_gb, 100)
         self.assertEqual(
             settings.images["hyperstack"],
@@ -92,13 +92,13 @@ class SettingsTests(unittest.TestCase):
         self.assertIsNone(settings.images["runpod"])
 
     def test_environment_overrides(self) -> None:
-        settings = StudioGpuSettings.from_environment(
+        settings = GpuBaseSettings.from_environment(
             {
-                "GPU_LEASE_STUDIO_JOB_USER": "worker",
-                "GPU_LEASE_STUDIO_JOB_ROOT": "/srv/jobs",
-                "GPU_LEASE_STUDIO_VENV": "/srv/venv",
-                "GPU_LEASE_STUDIO_VOLUME_GB": "250",
-                "STUDIO_RUNPOD_IMAGE": "runpod-image",
+                "GPU_LEASE_BASE_JOB_USER": "worker",
+                "GPU_LEASE_BASE_JOB_ROOT": "/srv/jobs",
+                "GPU_LEASE_BASE_VENV": "/srv/venv",
+                "GPU_LEASE_BASE_VOLUME_GB": "250",
+                "GPU_LEASE_BASE_RUNPOD_IMAGE": "runpod-image",
             }
         )
         self.assertEqual(settings.job_user, "worker")
@@ -109,14 +109,14 @@ class SettingsTests(unittest.TestCase):
 
     def test_rejects_unsafe_paths_and_names(self) -> None:
         for environ in (
-            {"GPU_LEASE_STUDIO_JOB_ROOT": "relative/path"},
-            {"GPU_LEASE_STUDIO_JOB_ROOT": "/"},
-            {"GPU_LEASE_STUDIO_VENV": "/opt/../etc"},
-            {"GPU_LEASE_STUDIO_JOB_USER": "bad user"},
-            {"GPU_LEASE_STUDIO_VOLUME_GB": "5"},
+            {"GPU_LEASE_BASE_JOB_ROOT": "relative/path"},
+            {"GPU_LEASE_BASE_JOB_ROOT": "/"},
+            {"GPU_LEASE_BASE_VENV": "/opt/../etc"},
+            {"GPU_LEASE_BASE_JOB_USER": "bad user"},
+            {"GPU_LEASE_BASE_VOLUME_GB": "5"},
         ):
             with self.assertRaises(ValueError, msg=environ):
-                StudioGpuSettings.from_environment(environ)
+                GpuBaseSettings.from_environment(environ)
 
 
 class WorkloadTests(unittest.TestCase):
@@ -124,7 +124,7 @@ class WorkloadTests(unittest.TestCase):
         self.workload = build({})
 
     def test_identity_and_gpu_allowlists(self) -> None:
-        self.assertEqual(self.workload.name, "studio-gpu")
+        self.assertEqual(self.workload.name, "gpu-base")
         self.assertIn("RTX A4000", self.workload.gpu_models("hyperstack"))
         self.assertIn("L4", self.workload.gpu_models("runpod"))
         self.assertEqual(self.workload.gpu_models("openrelay"), ("L4",))
@@ -144,47 +144,57 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(transport.scripts, [BOOTSTRAP])
         self.assertEqual(
             transport.env,
-            {"STUDIO_JOB_USER": "worker", "STUDIO_JOB_ROOT": "/opt/studio-jobs", "STUDIO_VENV": "/opt/studio-venv"},
+            {
+                "BASE_JOB_USER": "worker",
+                "BASE_JOB_ROOT": "/srv/gpu/jobs",
+                "BASE_VENV": "/srv/gpu/venv",
+            },
         )
-        self.assertEqual(info["kind"], "studio-gpu")
+        self.assertEqual(info["kind"], "gpu-base")
         self.assertEqual(info["owner"], "worker")
         self.assertEqual(info["privilege"], "runuser")
-        self.assertEqual(info["venv"], "/opt/studio-venv")
-        self.assertEqual(info["job_root"], "/opt/studio-jobs")
-        self.assertEqual(info["python"], "/opt/studio-venv/bin/python")
+        self.assertEqual(info["venv"], "/srv/gpu/venv")
+        self.assertEqual(info["job_root"], "/srv/gpu/jobs")
+        self.assertEqual(info["python"], "/srv/gpu/venv/bin/python")
         self.assertEqual(info["layout_version"], 1)
 
     def test_provision_requires_the_owner_and_privilege_markers(self) -> None:
         class NoMarkers(FakeTransport):
             def run_script(self, script, *, timeout=300, env=None):
                 self.scripts.append(script)
-                return CommandResult(0, "studio-gpu machine ready\n", "")
+                return CommandResult(0, "gpu-base machine ready\n", "")
 
         with self.assertRaises(ValueError):
             self.workload.provision(provision_ctx(), NoMarkers())
 
     def test_venv_is_owned_by_the_job_owner_and_owner_only(self) -> None:
-        self.assertIn('chown -R "$JOB_OWNER":"$JOB_OWNER" "$STUDIO_VENV"', BOOTSTRAP)
-        self.assertIn('chmod -R u+rwX,go-rwx "$STUDIO_VENV"', BOOTSTRAP)
+        self.assertIn('chown -R "$JOB_OWNER":"$JOB_OWNER" "$BASE_VENV"', BOOTSTRAP)
+        self.assertIn('chmod -R u+rwX,go-rwx "$BASE_VENV"', BOOTSTRAP)
         self.assertNotIn("chown -R root:root", BOOTSTRAP)
         self.assertNotIn("chmod -R a+rX", BOOTSTRAP)
 
     def test_root_or_non_lowercase_job_user_is_rejected(self) -> None:
         for name in ("root", "0", "Ubuntu", "bad user", "a" * 40):
             with self.assertRaises(ValueError, msg=name):
-                StudioGpuSettings.from_environment({"GPU_LEASE_STUDIO_JOB_USER": name})
+                GpuBaseSettings.from_environment({"GPU_LEASE_BASE_JOB_USER": name})
 
     def test_bootstrap_is_machine_readiness_only(self) -> None:
-        # Workflow content must stay with the client's workflow registry.
+        # Workflow content must stay with the client's workflow registry, and
+        # the built-in workload must not carry a consumer's brand.
         for forbidden in ("comfy", "comfyui", "model", "pip install torch", "custom_node"):
             self.assertNotIn(forbidden, BOOTSTRAP.lower())
+        self.assertNotIn("studio", BOOTSTRAP.lower())
+        self.assertNotIn("studio", READINESS.lower())
+        # Workflow-specific system tools (for example exiftool) are the client's
+        # concern, not the generic base image.
+        self.assertNotIn("exiftool", BOOTSTRAP.lower())
         self.assertIn("nvidia-smi", BOOTSTRAP)
         self.assertIn("useradd", BOOTSTRAP)
         self.assertIn("python3 -m venv", BOOTSTRAP)
 
     def test_job_root_is_owned_by_the_login_user_when_ssh_is_not_root(self) -> None:
-        # On Hyperstack the SSH user is `ubuntu` (non-root) and jobs run as that
-        # user, so a dedicated owner would lock it out of the job tree.
+        # On a non-root provider login the login user runs the jobs, so a
+        # dedicated owner would lock it out of the job tree.
         self.assertIn('if [ "$(id -u)" -eq 0 ]', BOOTSTRAP)
         self.assertIn('JOB_OWNER="$(id -un)"', BOOTSTRAP)
         self.assertIn('chown "$JOB_OWNER:$JOB_OWNER"', BOOTSTRAP)

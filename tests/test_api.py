@@ -66,6 +66,19 @@ class ApiTests(unittest.TestCase):
             final = client.get(f"/v1/sessions/{session_id}", headers=headers)
             self.assertEqual(final.json()["session"]["state"], "deleted")
 
+    def test_unknown_workload_is_404_not_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = make_settings(root)
+            store, kernel = make_kernel(root, FakeProvider(), FakeWorkload())
+            client = TestClient(create_app(kernel, store, settings))
+            response = client.get(
+                "/v1/capacity?workload=studio-gpu",
+                headers={"Authorization": "Bearer test-token"},
+            )
+            self.assertEqual(response.status_code, 404, response.text)
+            self.assertEqual(response.json()["error"]["code"], "not_found")
+
     def test_cors_preflight_is_not_blocked_by_auth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -275,6 +288,13 @@ class ApiTests(unittest.TestCase):
             kinds = [event["kind"] for event in events.json()["events"]]
             self.assertIn("session_adopted", kinds)
             self.assertIn("lease_renewed", kinds)
+            by_kind = {event["kind"]: event for event in events.json()["events"]}
+            self.assertEqual(
+                by_kind["session_adopted"]["data"]["provider"], "hyperstack"
+            )
+            self.assertNotIn("remote_id", by_kind["session_adopted"]["data"])
+            self.assertIn("lease_expires_at", by_kind["lease_renewed"]["data"])
+            self.assertIsInstance(by_kind["lease_renewed"]["data"], dict)
             tail = events.json()["events"][-1]["id"]
             empty = client.get("/v1/events", headers=headers, params={"after_id": tail})
             self.assertEqual(empty.json()["events"], [])

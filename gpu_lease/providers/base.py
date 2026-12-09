@@ -350,6 +350,18 @@ class ProviderCapabilities:
     notes: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class ProviderCheck:
+    """Read-only preflight result; never includes credentials."""
+
+    provider: str
+    api_ok: bool
+    ssh_key_ok: bool
+    offers: int
+    image_ok: bool | None = None
+    notes: tuple[str, ...] = ()
+
+
 def parse_json(response: HttpResponse, *, allow_empty: bool = False) -> Any:
     if not response.body:
         if allow_empty:

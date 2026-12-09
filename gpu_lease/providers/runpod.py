@@ -17,6 +17,7 @@ from gpu_lease.providers.base import (
     LaunchSpec,
     RUNPOD_GPU_IDS,
     ProviderCapabilities,
+    ProviderCheck,
     ProviderError,
     ProviderErrorKind,
     ProviderPod,
@@ -57,12 +58,12 @@ def _hostkey_url(pod_id: str) -> str:
 def _hostkey_startup() -> str:
     """Pod startup that publishes the SSH host key, then runs the image normally.
 
-    Runpod's API does not expose a pod's host key, so the manager reads it over
+    Runpod's API does not expose a pod's host key, so GPU Lease reads it over
     Runpod's TLS-authenticated HTTPS proxy. The published key is public.
     """
     return (
         "ssh-keygen -A >/dev/null 2>&1 || true; "
-        f"python3 -u -c {shlex.quote(_HOSTKEY_SERVER)} >/tmp/studio-hostkey.log 2>&1 & "
+        f"python3 -u -c {shlex.quote(_HOSTKEY_SERVER)} >/tmp/gpu-lease-hostkey.log 2>&1 & "
         "if [ -x /start.sh ]; then exec /start.sh; fi; "
         "if [ -x /opt/runpod/start.sh ]; then exec /opt/runpod/start.sh; fi; "
         "exec /bin/bash -c 'tail -f /dev/null'"
@@ -97,13 +98,40 @@ class RunpodProvider(JsonApiClient):
             update_runtime_deadline=False,
             independently_billed_storage=True,
             notes=(
-                "Uses standard Pods and the REST API v2; Serverless is not used to run manager workloads.",
+                "Uses standard Pods and the REST API v2; Serverless is not used to run GPU Lease workloads.",
                 "Pod-local persistent mounts are deleted with the pod; network/global volumes are separate resources.",
                 "Network and global volume deletion is verified with a follow-up provider lookup.",
                 "SSH needs a registered account key, startSsh support in the selected image, and direct SSH for forwarding/SFTP.",
                 "No provider-side maximum-runtime safeguard is documented for this API; only a worker deadline can be enforced.",
                 "A Runpod volume may have remaining storage charges after a pod stops; do not equate stopped with zero-cost.",
             ),
+        )
+
+    def check(self, image: str | None = None) -> ProviderCheck:
+        """Read-only API/config preflight; never creates or deletes resources."""
+        notes: list[str] = []
+        api_ok = False
+        offers = 0
+        try:
+            items = self.capacity()
+            offers = sum(1 for item in items if item.available is True)
+            api_ok = True
+        except ProviderError as exc:
+            notes.append(f"API: {exc}")
+
+        ssh_key_ok = False
+        try:
+            ssh_key_ok = any(key.strip() for key in self.list_ssh_keys())
+            if not ssh_key_ok:
+                notes.append("SSH key: no account SSH key is registered")
+        except ProviderError as exc:
+            notes.append(f"SSH key: {exc}")
+
+        image_ok = bool(image) if image is not None else None
+        if image is not None and not image:
+            notes.append("image: workload has no Runpod image")
+        return ProviderCheck(
+            self.kind, api_ok, ssh_key_ok, offers, image_ok=image_ok, notes=tuple(notes)
         )
 
     def capacity(self) -> list[CapacityItem]:
@@ -182,7 +210,7 @@ class RunpodProvider(JsonApiClient):
             "mounts": {"persistent": {"size": spec.volume_gb, "path": "/workspace"}},
             "ports": ["22/tcp", f"{HOSTKEY_HTTP_PORT}/http"],
             "startSsh": True,
-            # Publish the pod's SSH host key on an HTTP port so the manager can read
+            # Publish the pod's SSH host key on an HTTP port so GPU Lease can read
             # it over Runpod's TLS-authenticated proxy and enroll it strictly.
             "entrypoint": ["/bin/bash", "-c"],
             "cmd": [_hostkey_startup()],
@@ -231,8 +259,8 @@ class RunpodProvider(JsonApiClient):
     def ssh_host_public_key(self, pod_id: str, *, timeout_seconds: float = 90.0) -> str:
         """Return the pod's ED25519 SSH host public key, read over Runpod's HTTPS proxy.
 
-        The pod publishes the key on an HTTP port (see ``_hostkey_startup``); the
-        manager fetches it from ``https://<pod>-<port>.proxy.runpod.net/hostkey``,
+        The pod publishes the key on an HTTP port (see ``_hostkey_startup``); GPU
+        Lease fetches it from ``https://<pod>-<port>.proxy.runpod.net/hostkey``,
         a channel authenticated by Runpod's TLS certificate, then enrolls it with
         strict checking. The published key is public, so no secret is exchanged.
         Redirects are refused: following one would hand the pinned key to a host

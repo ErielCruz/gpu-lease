@@ -33,14 +33,14 @@ class WorkloadLoaderTests(unittest.TestCase):
 
         with patch.object(loader, "entry_points", return_value=[FakeEntryPoint("demo", factory)]):
             workloads = loader.load_workloads({"A": "1"})
-        self.assertEqual(sorted(workloads), ["demo-desktop", "studio-gpu"])
+        self.assertEqual(sorted(workloads), ["demo-desktop", "gpu-base"])
         self.assertEqual(seen["environ"], {"A": "1"})
 
-    def test_builtin_studio_gpu_is_always_present(self) -> None:
+    def test_builtin_gpu_base_is_always_present(self) -> None:
         with patch.object(loader, "entry_points", return_value=[]):
             workloads = loader.load_workloads()
-        self.assertEqual(sorted(workloads), ["studio-gpu"])
-        self.assertIn("RTX A4000", workloads["studio-gpu"].gpu_models("hyperstack"))
+        self.assertEqual(sorted(workloads), ["gpu-base"])
+        self.assertIn("RTX A4000", workloads["gpu-base"].gpu_models("hyperstack"))
 
     def test_broken_plugin_is_skipped(self) -> None:
         with patch.object(
@@ -48,26 +48,25 @@ class WorkloadLoaderTests(unittest.TestCase):
             "entry_points",
             return_value=[FakeEntryPoint("broken", None, fail=True)],
         ):
-            self.assertEqual(sorted(loader.load_workloads()), ["studio-gpu"])
+            self.assertEqual(sorted(loader.load_workloads()), ["gpu-base"])
 
     def test_duplicate_name_keeps_first(self) -> None:
         first = FakeEntryPoint("first", lambda env: FakeWorkload("same"))
         second = FakeEntryPoint("second", lambda env: FakeWorkload("same"))
         with patch.object(loader, "entry_points", return_value=[first, second]):
             workloads = loader.load_workloads()
-        self.assertEqual(sorted(workloads), ["same", "studio-gpu"])
+        self.assertEqual(sorted(workloads), ["gpu-base", "same"])
 
     def test_plugin_cannot_override_the_builtin(self) -> None:
-        # The built-in wins: a plugin claiming the studio-gpu name is ignored.
-        clash = FakeEntryPoint("clash", lambda env: FakeWorkload("studio-gpu"))
+        clash = FakeEntryPoint("clash", lambda env: FakeWorkload("gpu-base"))
         with patch.object(loader, "entry_points", return_value=[clash]):
             workloads = loader.load_workloads()
-        self.assertEqual(list(workloads), ["studio-gpu"])
-        self.assertTrue(hasattr(workloads["studio-gpu"], "gpu_models"))
+        self.assertEqual(list(workloads), ["gpu-base"])
+        self.assertTrue(hasattr(workloads["gpu-base"], "gpu_models"))
 
     def test_no_plugins_is_valid(self) -> None:
         with patch.object(loader, "entry_points", return_value=[]):
-            self.assertEqual(sorted(loader.load_workloads()), ["studio-gpu"])
+            self.assertEqual(sorted(loader.load_workloads()), ["gpu-base"])
 
 
 if __name__ == "__main__":

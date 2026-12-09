@@ -53,6 +53,10 @@ class KernelError(RuntimeError):
     pass
 
 
+class UnknownWorkload(KernelError):
+    pass
+
+
 class NoCapacity(KernelError):
     pass
 
@@ -76,6 +80,7 @@ class Kernel:
         self.worker_id = worker_id or f"gpu-lease:{uuid.uuid4().hex[:8]}"
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.transport_factory = transport_factory or self._default_transport
+        self._last_event_prune: str | None = None
 
     # --------------------------------------------------------------- public
 
@@ -96,7 +101,7 @@ class Kernel:
         if existing is not None:
             payload = self.store.get_launch_payload(request.intent_id) or {}
             expected = {
-                "workload": request.workload,
+                "workload": workload.name,
                 "purpose": request.purpose,
                 "ttl_seconds": request.ttl_minutes * 60,
             }
@@ -136,8 +141,8 @@ class Kernel:
             raise NoCapacity(detail)
         candidates = [offer.candidate for offer in result.offers]
         volume = candidates[0].storage_size_gb
-        return self.store.reserve_launch(
-            workload=request.workload,
+        intent = self.store.reserve_launch(
+            workload=workload.name,
             purpose=request.purpose,
             intent_id=request.intent_id,
             candidates=candidates,
@@ -146,27 +151,72 @@ class Kernel:
             request_meta={"gpu": request.gpu, "providers": list(request.providers)},
             now=self._now(),
         )
+        session = self.store.get_session(intent.session_id)
+        candidate = candidates[0]
+        self._event(
+            intent.session_id,
+            "session_reserved",
+            f"reserved {workload.name} on {candidate.provider_kind}/{candidate.gpu_model}",
+            phase="launch",
+            outcome="reserved",
+            state=session["state"] if session else "reserved",
+            workload=workload.name,
+            provider=candidate.provider_kind,
+            gpu_model=candidate.gpu_model,
+            hourly_rate=candidate.hourly_rate,
+            currency=candidate.currency,
+            storage_gb=candidate.storage_size_gb,
+            ttl_seconds=request.ttl_minutes * 60,
+        )
+        return intent
 
     def run_once(self) -> bool:
         progressed = False
+        self._prune_events_if_due()
         for shutdown_id in self.store.expire_ttl(
             force=self.settings.ttl_force, now=self._now()
         ):
             shutdown = self.store.get_shutdown(shutdown_id)
-            self.store.add_event(
-                session_id=shutdown["session_id"] if shutdown else None,
-                kind="ttl_shutdown_requested",
-                detail=f"shutdown {shutdown_id}",
-                now=self._now(),
+            session = (
+                self.store.get_session(shutdown["session_id"])
+                if shutdown is not None
+                else None
+            )
+            self._event(
+                shutdown["session_id"] if shutdown is not None else None,
+                "ttl_shutdown_requested",
+                "TTL elapsed; shutdown requested",
+                phase="shutdown",
+                outcome="requested",
+                reason_code="ttl",
+                state=session["state"] if session else None,
+                provider=session["provider_kind"] if session else None,
+                workload=session["workload"] if session else None,
+                session_age_seconds=(
+                    _seconds_since(session.get("created_at"), self._now())
+                    if session
+                    else None
+                ),
             )
             progressed = True
 
         for session_id in self.store.expire_unbound_ttl(now=self._now()):
-            self.store.add_event(
-                session_id=session_id,
-                kind="ttl_unbound_abandoned",
-                detail="TTL elapsed before a provider resource was bound",
-                now=self._now(),
+            session = self.store.get_session(session_id)
+            self._event(
+                session_id,
+                "ttl_unbound_abandoned",
+                "TTL elapsed before a provider resource was bound",
+                phase="launch",
+                outcome="abandoned",
+                reason_code="ttl",
+                state=session["state"] if session else "failed",
+                provider=session["provider_kind"] if session else None,
+                workload=session["workload"] if session else None,
+                session_age_seconds=(
+                    _seconds_since(session.get("created_at"), self._now())
+                    if session
+                    else None
+                ),
             )
             progressed = True
 
@@ -205,11 +255,13 @@ class Kernel:
         """
         released = self.store.release_stale_claims(now=self._now())
         if released:
-            self.store.add_event(
-                session_id=None,
-                kind="stale_claims_released",
-                detail=f"released {released} claim(s) left by a dead worker",
-                now=self._now(),
+            self._event(
+                None,
+                "stale_claims_released",
+                "released claims left by a dead worker",
+                phase="worker",
+                outcome="recovered",
+                command_count=released,
             )
         return released
 
@@ -267,20 +319,43 @@ class Kernel:
         if command is None or command["state"] != "reconciliation_required":
             raise KernelError("launch command is not awaiting reconciliation")
         self.store.requeue_reconciliation(command["id"], next_at=self._now(), now=self._now())
+        self._event(
+            session_id,
+            "create_reconcile_requested",
+            "create reconciliation requested",
+            phase="launch",
+            outcome="reconcile",
+            state=session["state"],
+            workload=session["workload"],
+            provider=session["provider_kind"],
+        )
         return {"state": "queued"}
 
     def mark_safe(self, session_id: str, note: str) -> bool:
-        return self.store.mark_safe_to_delete(session_id, note, now=self._now())
+        marked = self.store.mark_safe_to_delete(session_id, note, now=self._now())
+        if marked:
+            self._event(
+                session_id,
+                "safe_to_delete_marked",
+                "workspace marked safe to delete",
+                phase="shutdown",
+                outcome="ready",
+                safety_ok=True,
+            )
+        return marked
 
     def renew(self, session_id: str) -> dict[str, Any]:
         """Slide the lease window: the client's durable 'still in use' signal."""
         expires_at = self.store.renew_lease(session_id, now=self._now())
         session = self.store.get_session(session_id)
-        self.store.add_event(
-            session_id=session_id,
-            kind="lease_renewed",
-            detail=f"lease window extended to {expires_at}",
-            now=self._now(),
+        self._event(
+            session_id,
+            "lease_renewed",
+            "lease window extended",
+            phase="run",
+            outcome="renewed",
+            state=session["state"] if session else None,
+            lease_expires_at=expires_at,
         )
         return {
             "session_id": session_id,
@@ -341,7 +416,7 @@ class Kernel:
             provider_kind=provider_kind,
             account_ref=account_ref or (settings.account_ref if settings else "default"),
             remote_id=str(remote_id),
-            workload=workload,
+            workload=workload_obj.name,
             purpose=purpose.strip(),
             volume_gb=size,
             storage_size_gb=pod.volume_gb or size,
@@ -353,13 +428,22 @@ class Kernel:
         self.store.enqueue_command(
             session_id=session_id, kind="provision", payload={}, now=self._now()
         )
-        self.store.add_event(
-            session_id=session_id,
-            kind="session_adopted",
-            detail=f"adopted {provider_kind} resource {remote_id}",
-            now=self._now(),
-        )
         session = self.store.get_session(session_id)
+        self._event(
+            session_id,
+            "session_adopted",
+            f"adopted a {provider_kind} resource",
+            phase="adopt",
+            outcome="success",
+            state=session["state"] if session else "starting",
+            workload=workload_obj.name,
+            provider=provider_kind,
+            gpu_model=pod.gpu_model,
+            hourly_rate=pod.hourly_rate,
+            currency=pod.currency,
+            storage_gb=size,
+            ttl_seconds=ttl * 60,
+        )
         return {
             "session_id": session_id,
             "state": session["state"] if session else "starting",
@@ -375,11 +459,13 @@ class Kernel:
         if shutdown is None:
             raise KernelError("no active shutdown is awaiting an inventory")
         self.store.confirm_inventory(shutdown["id"], note=note, now=self._now())
-        self.store.add_event(
-            session_id=session_id,
-            kind="inventory_confirmed",
-            detail=note or "owner confirmed the storage inventory",
-            now=self._now(),
+        self._event(
+            session_id,
+            "inventory_confirmed",
+            "owner confirmed the storage inventory",
+            phase="shutdown",
+            outcome="ready",
+            inventory_complete=True,
         )
         return {"shutdown_id": shutdown["id"], "inventory_complete": True}
 
@@ -391,26 +477,64 @@ class Kernel:
         force: bool,
         forced_by: str | None,
     ) -> str:
-        return self.store.request_shutdown(
+        session = self.store.get_session(session_id)
+        shutdown_id = self.store.request_shutdown(
             session_id,
             reason=reason,
             force=force,
             forced_by=forced_by,
             now=self._now(),
         )
+        self._event(
+            session_id,
+            "shutdown_requested",
+            "shutdown requested",
+            phase="shutdown",
+            outcome="requested",
+            reason_code=reason,
+            force=force,
+            state=session["state"] if session else None,
+            provider=session["provider_kind"] if session else None,
+            workload=session["workload"] if session else None,
+            session_age_seconds=(
+                _seconds_since(session.get("created_at"), self._now())
+                if session
+                else None
+            ),
+        )
+        return shutdown_id
 
     def shutdown_status(self, session_id: str) -> dict[str, Any] | None:
         shutdown = self.store.get_shutdown_for_session(session_id)
         return _public_shutdown(shutdown) if shutdown else None
 
     def abandon(self, session_id: str) -> None:
+        session = self.store.get_session(session_id)
         self.store.abandon_session(session_id, now=self._now())
+        self._event(
+            session_id,
+            "session_abandoned",
+            "session abandoned",
+            phase="launch",
+            outcome="abandoned",
+            state=session["state"] if session else "failed",
+            provider=session["provider_kind"] if session else None,
+            workload=session["workload"] if session else None,
+        )
 
     def cancel_shutdown(self, session_id: str, *, reason: str = "owner_cancel") -> None:
         shutdown = self.store.get_shutdown_for_session(session_id)
         if shutdown is None:
             raise KernelError("shutdown does not exist")
         self.store.cancel_shutdown(shutdown["id"], detail=reason, now=self._now())
+        self._event(
+            session_id,
+            "shutdown_cancelled",
+            "shutdown cancelled",
+            phase="shutdown",
+            outcome="cancelled",
+            reason_code=reason,
+        )
         session = self.store.get_session(session_id)
         if session is not None and session["state"] == "starting":
             self.store.enqueue_command(
@@ -492,6 +616,14 @@ class Kernel:
         self.store.enqueue_command(
             session_id=session_id, kind="provision", payload={}, now=self._now()
         )
+        self._event(
+            session_id,
+            "provision_retry_requested",
+            "provisioning retry requested",
+            phase="provision",
+            outcome="retry",
+            state="starting",
+        )
 
     def resolve_create(
         self,
@@ -531,6 +663,16 @@ class Kernel:
                         "create attempt is still inside the 5-minute absence grace window"
                     )
             self.store.release_orphan_launch(session_id, note=note, now=self._now())
+            self._event(
+                session_id,
+                "orphan_launch_released",
+                "orphan launch released",
+                phase="launch",
+                outcome="released",
+                state="failed",
+                workload=session["workload"],
+                provider=session["provider_kind"],
+            )
             return {"state": "released"}
         if provider_id:
             selected = next((pod for pod in pods if pod.provider_id == provider_id), None)
@@ -549,8 +691,23 @@ class Kernel:
             state="needs_attention" if not self._matches_launch(pod, spec, candidate.provider_kind) else "starting",
             now=self._now(),
         )
-        if self._matches_launch(pod, spec, candidate.provider_kind):
+        bound = self._matches_launch(pod, spec, candidate.provider_kind)
+        if bound:
             self.store.enqueue_command(session_id=session_id, kind="provision", payload={}, now=self._now())
+        self._event(
+            session_id,
+            "create_resolved",
+            "create resolved",
+            phase="launch",
+            outcome="success" if bound else "review",
+            state="starting" if bound else "needs_attention",
+            workload=session["workload"],
+            provider=candidate.provider_kind,
+            gpu_model=pod.gpu_model,
+            hourly_rate=pod.hourly_rate,
+            currency=pod.currency,
+            storage_gb=pod.volume_gb or spec.volume_gb,
+        )
         return {"state": "bound", "provider_id": pod.provider_id}
 
     # --------------------------------------------------------------- launch
@@ -644,11 +801,22 @@ class Kernel:
                         next_at=_after(self._now(), 30),
                         now=self._now(),
                     )
-                    self.store.add_event(
-                        session_id=claim.session_id,
-                        kind="create_uncertain",
-                        detail=str(exc),
-                        now=self._now(),
+                    self._event(
+                        claim.session_id,
+                        "launch_uncertain",
+                        "provider create outcome is uncertain",
+                        phase="launch",
+                        outcome="uncertain",
+                        state="create_uncertain",
+                        workload=session["workload"] if session else None,
+                        provider=candidate.provider_kind,
+                        gpu_model=candidate.gpu_model,
+                        error_type=type(exc).__name__,
+                        launch_seconds=(
+                            _seconds_since(session.get("created_at"), self._now())
+                            if session
+                            else None
+                        ),
                     )
                     return
                 errors.append(f"{candidate.provider_kind}/{candidate.gpu_model}: {exc}")
@@ -685,14 +853,20 @@ class Kernel:
                         claim.command_id, claim.claim_token, payload, now=self._now()
                     )
                     delay = CREATE_RETRY_DELAYS[retries[key] - 1]
-                    self.store.add_event(
-                        session_id=claim.session_id,
-                        kind="create_retry",
-                        detail=(
-                            f"{key} retry {retries[key]}/{len(CREATE_RETRY_DELAYS)} "
-                            f"in {delay}s: {exc}"
-                        ),
-                        now=self._now(),
+                    self._event(
+                        claim.session_id,
+                        "launch_retry",
+                        "retrying the preferred GPU",
+                        phase="launch",
+                        outcome="retry",
+                        state=session["state"] if session else None,
+                        workload=session["workload"] if session else None,
+                        provider=candidate.provider_kind,
+                        gpu_model=candidate.gpu_model,
+                        attempt=retries[key],
+                        attempt_limit=len(CREATE_RETRY_DELAYS),
+                        retry_delay_seconds=delay,
+                        error_type=type(exc).__name__,
                     )
                     self.store.finish_command(
                         claim.command_id,
@@ -942,8 +1116,24 @@ class Kernel:
                 "succeeded",
                 now=self._now(),
             )
+        self._event(
+            session["id"],
+            "launch_succeeded",
+            f"launched {candidate.provider_kind}/{candidate.gpu_model}",
+            phase="launch",
+            outcome="success",
+            state="starting",
+            workload=session["workload"],
+            provider=candidate.provider_kind,
+            gpu_model=candidate.gpu_model,
+            hourly_rate=pod.hourly_rate,
+            currency=pod.currency,
+            storage_gb=spec.volume_gb,
+            launch_seconds=_seconds_since(session.get("created_at"), self._now()),
+        )
 
     def _fail_launch(self, claim: CommandClaim, detail: str) -> None:
+        session = self.store.get_session(claim.session_id)
         self.store.set_session_state(
             claim.session_id, "failed", failure_reason=detail, now=self._now()
         )
@@ -954,6 +1144,21 @@ class Kernel:
             outcome="failed",
             error=detail[:2000],
             now=self._now(),
+        )
+        self._event(
+            claim.session_id,
+            "launch_failed",
+            "launch failed",
+            phase="launch",
+            outcome="failure",
+            state="failed",
+            workload=session["workload"] if session else None,
+            provider=session["provider_kind"] if session else None,
+            launch_seconds=(
+                _seconds_since(session.get("created_at"), self._now())
+                if session
+                else None
+            ),
         )
 
     # --------------------------------------------------------------- provision
@@ -1054,6 +1259,21 @@ class Kernel:
                 result={"connection": info},
                 now=self._now(),
             )
+            self._event(
+                session["id"],
+                "provisioned",
+                "machine ready",
+                phase="provision",
+                outcome="success",
+                state="running",
+                workload=session["workload"],
+                provider=session["provider_kind"],
+                layout_version=info.get("layout_version"),
+                privilege=info.get("privilege"),
+                provision_seconds=_seconds_since(
+                    session.get("created_at"), self._now()
+                ),
+            )
         except Exception as exc:  # noqa: BLE001
             if "host key is not available yet" in str(exc).lower():
                 self.store.finish_command(
@@ -1085,14 +1305,47 @@ class Kernel:
                 )
             except Exception:  # noqa: BLE001 - terminal state won the race
                 pass
-            self.store.add_event(
-                session_id=session["id"],
-                kind="provision_failed",
-                detail=detail,
-                now=self._now(),
+            self._event(
+                session["id"],
+                "provision_failed",
+                "provisioning failed",
+                phase="provision",
+                outcome="failure",
+                state="needs_attention",
+                workload=session["workload"],
+                provider=session["provider_kind"],
+                error_type=type(exc).__name__,
+                provision_seconds=_seconds_since(
+                    session.get("created_at"), self._now()
+                ),
             )
 
     # --------------------------------------------------------------- shutdown
+
+    def _mark_cleanup_uncertain(
+        self,
+        shutdown_id: str,
+        session_id: str,
+        detail: str,
+        *,
+        claim_token: str,
+        error_type: str = "CleanupError",
+    ) -> None:
+        self.store.mark_cleanup_uncertain(
+            shutdown_id, detail, claim_token=claim_token, now=self._now()
+        )
+        session = self.store.get_session(session_id)
+        self._event(
+            session_id,
+            "shutdown_uncertain",
+            "cleanup could not be confirmed",
+            phase="shutdown",
+            outcome="uncertain",
+            state="cleanup_uncertain",
+            workload=session["workload"] if session else None,
+            provider=session["provider_kind"] if session else None,
+            error_type=error_type,
+        )
 
     def _run_shutdown(self, shutdown_id: str) -> None:
         claim = self.store.claim_shutdown(
@@ -1113,11 +1366,12 @@ class Kernel:
             return
         session = self.store.get_session(claim.session_id)
         if session is None or not session.get("remote_id"):
-            self.store.mark_cleanup_uncertain(
+            self._mark_cleanup_uncertain(
                 shutdown_id,
+                claim.session_id,
                 "session has no bound remote resource",
                 claim_token=claim.claim_token,
-                now=self._now(),
+                error_type="MissingRemoteResource",
             )
             return
         provider = self.providers.get(session["provider_kind"])
@@ -1153,6 +1407,15 @@ class Kernel:
                 )
                 return
             if not decision.ready:
+                self._event(
+                    session["id"],
+                    "shutdown_awaiting_safety",
+                    "shutdown awaiting workspace safety",
+                    phase="shutdown",
+                    outcome="blocked",
+                    safety_ok=False,
+                    force=claim.force,
+                )
                 self.store.release_shutdown_claim(
                     shutdown_id,
                     claim.claim_token,
@@ -1161,6 +1424,15 @@ class Kernel:
                     now=self._now(),
                 )
                 return
+            self._event(
+                session["id"],
+                "shutdown_safety_checked",
+                "workspace safety check passed",
+                phase="shutdown",
+                outcome="ready",
+                safety_ok=True,
+                force=claim.force,
+            )
 
             if not shutdown.get("inventory_complete"):
                 try:
@@ -1202,6 +1474,16 @@ class Kernel:
                     expected=len(records),
                     now=self._now(),
                 )
+                self._event(
+                    session["id"],
+                    "storage_inventory",
+                    "storage inventory captured",
+                    phase="shutdown",
+                    outcome="ready" if complete else "blocked",
+                    inventory_complete=complete,
+                    storage_count=len(records),
+                    storage_gb=sum(float(item["size_gb"] or 0) for item in records),
+                )
                 if not complete:
                     detail = (
                         "provider reported no storage resources for a live VM; "
@@ -1228,41 +1510,45 @@ class Kernel:
             try:
                 current = provider.inspect(session["remote_id"])
             except Exception as exc:  # noqa: BLE001
-                self.store.mark_cleanup_uncertain(
+                self._mark_cleanup_uncertain(
                     shutdown_id,
+                    session["id"],
                     f"VM inspection failed: {type(exc).__name__}",
                     claim_token=claim.claim_token,
-                    now=self._now(),
+                    error_type=type(exc).__name__,
                 )
                 return
             if current is not None:
                 try:
                     result = provider.terminate(session["remote_id"])
                 except Exception as exc:  # noqa: BLE001
-                    self.store.mark_cleanup_uncertain(
+                    self._mark_cleanup_uncertain(
                         shutdown_id,
+                        session["id"],
                         f"VM deletion failed: {type(exc).__name__}",
                         claim_token=claim.claim_token,
-                        now=self._now(),
+                        error_type=type(exc).__name__,
                     )
                     return
                 if not result.absence_confirmed:
-                    self.store.mark_cleanup_uncertain(
+                    self._mark_cleanup_uncertain(
                         shutdown_id,
+                        session["id"],
                         "VM deletion was not confirmed absent",
                         claim_token=claim.claim_token,
-                        now=self._now(),
+                        error_type="DeletionUnconfirmed",
                     )
                     return
             for resource in self.store.get_inventory(shutdown_id):
                 if resource["deletion_state"] == "deleted":
                     continue
                 if resource["shared"]:
-                    self.store.mark_cleanup_uncertain(
+                    self._mark_cleanup_uncertain(
                         shutdown_id,
+                        session["id"],
                         "shared storage requires manual cleanup",
                         claim_token=claim.claim_token,
-                        now=self._now(),
+                        error_type="SharedStorage",
                     )
                     return
                 if resource["deleted_with_pod"]:
@@ -1277,19 +1563,21 @@ class Kernel:
                 try:
                     deletion = provider.delete_storage(resource["storage_id"])
                 except Exception as exc:  # noqa: BLE001
-                    self.store.mark_cleanup_uncertain(
+                    self._mark_cleanup_uncertain(
                         shutdown_id,
+                        session["id"],
                         f"storage deletion failed: {type(exc).__name__}",
                         claim_token=claim.claim_token,
-                        now=self._now(),
+                        error_type=type(exc).__name__,
                     )
                     return
                 if not deletion.absence_confirmed:
-                    self.store.mark_cleanup_uncertain(
+                    self._mark_cleanup_uncertain(
                         shutdown_id,
+                        session["id"],
                         "storage deletion was not confirmed absent",
                         claim_token=claim.claim_token,
-                        now=self._now(),
+                        error_type="DeletionUnconfirmed",
                     )
                     return
                 self.store.set_storage_state(
@@ -1301,6 +1589,36 @@ class Kernel:
                 )
             self.store.complete_shutdown(
                 shutdown_id, claim.claim_token, now=self._now()
+            )
+            inventory = self.store.get_inventory(shutdown_id)
+            self._event(
+                session["id"],
+                "shutdown_completed",
+                "pod and storage deleted",
+                phase="delete",
+                outcome="success",
+                state="deleted",
+                workload=session["workload"],
+                provider=session["provider_kind"],
+                storage_deleted=True,
+                absence_confirmed=True,
+                inventory_complete=True,
+                storage_count=len(inventory),
+                deleted_with_pod_count=sum(
+                    1 for item in inventory if item["deleted_with_pod"]
+                ),
+                independent_deleted_count=sum(
+                    1 for item in inventory if not item["deleted_with_pod"]
+                ),
+                lifetime_seconds=_seconds_since(
+                    session.get("created_at"), self._now()
+                ),
+                provision_seconds=_seconds_since(
+                    session.get("created_at"), session.get("ttl_started_at")
+                ),
+                shutdown_seconds=_seconds_since(
+                    shutdown.get("created_at"), self._now()
+                ),
             )
             workload = self._workload(session["workload"])
             try:
@@ -1349,8 +1667,39 @@ class Kernel:
     def _workload(self, name: str) -> Workload:
         workload = self.workloads.get(name)
         if workload is None:
-            raise KernelError(f"unknown workload: {name}")
+            raise UnknownWorkload(f"unknown workload: {name}")
         return workload
+
+    def _event(
+        self,
+        session_id: str | None,
+        kind: str,
+        detail: str,
+        **data: Any,
+    ) -> None:
+        self.store.add_event(
+            session_id=session_id,
+            kind=kind,
+            detail=detail,
+            data=data,
+            now=self._now(),
+        )
+
+    def _prune_events_if_due(self) -> None:
+        if self.settings.event_retention_days <= 0:
+            return
+        now = self._now()
+        if self._last_event_prune is not None and _seconds_between(
+            self._last_event_prune, now
+        ) < 3600:
+            return
+        self._last_event_prune = now
+        try:
+            self.store.prune_events(
+                retention_days=self.settings.event_retention_days, now=now
+            )
+        except Exception:  # noqa: BLE001 - retention must not stop the worker
+            _logger.exception("event retention pruning failed")
 
     def _spec(
         self,
@@ -1440,6 +1789,15 @@ def _seconds_between(start: str, end: str) -> int:
     if end_dt.tzinfo is None:
         end_dt = end_dt.replace(tzinfo=timezone.utc)
     return int((end_dt - start_dt).total_seconds())
+
+
+def _seconds_since(value: str | None, end: str) -> int | None:
+    if not value:
+        return None
+    try:
+        return _seconds_between(str(value), end)
+    except (TypeError, ValueError):
+        return None
 
 
 def _after(value: str, seconds: int) -> str:

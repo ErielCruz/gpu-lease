@@ -99,6 +99,50 @@ class KernelTests(unittest.TestCase):
                 ).fetchone()
             self.assertEqual(row["state"], "released")
 
+            events = store.list_events(session_id=intent.session_id)
+            kinds = [event["kind"] for event in events]
+            for kind in (
+                "session_reserved",
+                "launch_succeeded",
+                "provisioned",
+                "shutdown_requested",
+                "safe_to_delete_marked",
+                "shutdown_completed",
+            ):
+                self.assertIn(kind, kinds)
+            for event in events:
+                for forbidden in ("purpose", "remote_id", "host", "path", "note"):
+                    self.assertNotIn(forbidden, event["data"])
+            provisioned = next(
+                event for event in events if event["kind"] == "provisioned"
+            )
+            self.assertIn("provision_seconds", provisioned["data"])
+            completed = next(
+                event for event in events if event["kind"] == "shutdown_completed"
+            )
+            self.assertIs(completed["data"]["absence_confirmed"], True)
+            self.assertIs(completed["data"]["storage_deleted"], True)
+            self.assertIn("lifetime_seconds", completed["data"])
+
+    def test_legacy_workload_name_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            provider = FakeProvider()
+            workload = FakeWorkload()
+            workload.name = "gpu-base"
+            settings = make_settings(root)
+            store = Store(settings.database_path, max_sessions=settings.max_sessions)
+            store.initialize()
+            kernel = Kernel(
+                store=store,
+                settings=settings,
+                providers={"hyperstack": provider},
+                workloads={"gpu-base": workload},
+                transport_factory=lambda *_: object(),
+            )
+            with self.assertRaises(KernelError):
+                launch(kernel, workload="studio-gpu")
+
     def test_force_bypasses_safety_gate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -6,6 +6,76 @@ check the provider console for remaining machines and storage after testing.
 Use one service instance per data directory. Provider availability, prices and
 account limits are controlled by the provider.
 
+## Requirements
+
+- Linux host, or the provided container. Source installs need Python 3.12,
+  `venv`, `pip`, Git, `curl`, and the OpenSSH client.
+- No local GPU. The GPU is created remotely; the service itself is small
+  (tens of MB of RAM; the container image is about 150 MB).
+- Outbound HTTPS to the provider APIs and SSH access to the leased machines.
+- At least one provider account with billing/credit, an API key, and the
+  service's SSH public key imported.
+- A writable data directory, an owner-only environment file, and a strong API
+  token.
+- A trusted network path for the API. Loopback is enough when clients run on
+  the same host. Remote clients need a private VPN/Tailscale, an SSH tunnel, or
+  a TLS reverse proxy; Tailscale is optional, not required.
+
+### Keys for beginners
+
+Two different keys are involved:
+
+- **Provider API key:** a secret password for the provider's API, not your
+  console login. Create it in the provider console, copy it once, put it in
+  `.env`, and never commit it.
+- **SSH key pair:** the private key stays on your machine; the public key
+  (`.pub`) is uploaded to the provider. The provider uses it to authorize SSH
+  to the leased machine.
+
+Generate the SSH key once:
+
+```sh
+ssh-keygen -t ed25519 -f "$HOME/.ssh/gpu-lease" -N ''
+cat "$HOME/.ssh/gpu-lease.pub"
+```
+
+In the provider console, add the `.pub` contents under SSH keys / key pairs:
+
+- **Hyperstack:** add it inside the same environment used for launch; record
+  the key name.
+- **Runpod:** add it to the account's SSH public keys.
+- **OpenRelay:** add it and record the key IDs.
+
+Use the `.pub` that matches the private-key path in your `.env`; the key
+name/ID identifies that uploaded public key. The provider only needs the public
+key, never the private one. Then put the API key, private-key path, and provider
+settings in `.env`, and run the read-only check:
+
+```sh
+.venv/bin/gpu-lease check
+```
+
+`check` verifies API access, SSH-key registration, image configuration, and
+current offers. It does not create or delete anything. Run it in the same
+environment as the service — a shell with `.env` loaded, or inside the
+container — because provider key paths are resolved there.
+
+### Operator vs client
+
+| Need | Self-hosted operator | Client using a running lease |
+| --- | --- | --- |
+| Provider account, billing, API key | yes | no |
+| GPU Lease host, `.env`, data directory | yes | no |
+| Provider SSH public key imported | yes | no |
+| API URL and bearer token | yes | yes |
+| SSH private key and host-key trust | yes | yes |
+| Outbound SSH to the leased machine | yes | yes |
+| Inbound port 22 on the service host | no | no |
+
+The service host needs outbound SSH to the GPU; it does not need its own
+inbound SSH server. Inbound 22 on the leased machine is controlled by the
+provider firewall (for Hyperstack, `GPU_LEASE_HYPERSTACK_SSH_CIDR`).
+
 ## 1. Install
 
 On Linux, install Python 3.12 with venv and pip, Git, and the OpenSSH client.
@@ -31,9 +101,21 @@ API token with a long random value, for example from `openssl rand -hex 32`.
 The example paths are literal; do not put `~` or shell expressions in an env
 file intended for systemd or Docker. Set only the provider keys you intend to
 use. The service must have outbound access to the provider APIs and SSH access
-to the created machines.
+to the created machines. Lifecycle events are local only; set
+`GPU_LEASE_EVENT_RETENTION_DAYS` if you need a different retention window
+(default 180; `0` keeps events forever). See [telemetry](TELEMETRY.md).
 
 ## 2. Configure at least one provider
+
+Grant the API key only the capabilities listed below. If your provider supports
+scoped keys, scope them to the project/environment used here; avoid account
+administration and billing permissions. GPU Lease never calls billing or user
+management APIs. If scopes are coarse, use a dedicated key and rotate it.
+
+One-time manual steps: create the account and API key, import the public SSH
+key, and configure the environment/image. GPU Lease uses the API key to create
+and delete GPU resources; it does not create accounts, billing, or provider SSH
+keys.
 
 ### Hyperstack
 
@@ -50,10 +132,14 @@ to the created machines.
    service connects, followed by `/32` (or an authorized CIDR no broader than
    `/24`). Replace the example address. Ensure it remains current.
 4. Configure the fallback environment and region only if you have prepared
-   them; otherwise clear both fallback values. For `studio-gpu`, the workload
+   them; otherwise clear both fallback values. For `gpu-base`, the workload
    defaults to `Ubuntu Server 24.04 LTS R570 CUDA 12.8`; override with
-   `GPU_LEASE_STUDIO_HYPERSTACK_IMAGE` if needed. Image availability and GPU
+   `GPU_LEASE_BASE_HYPERSTACK_IMAGE` if needed. Image availability and GPU
    capacity vary by region.
+5. Minimum API capabilities: read environments, flavors, images, keypairs,
+   stocks, and pricebook; create, read, and delete virtual machines; read VM
+   logs. If keys can be environment-scoped, scope to the environment(s) you
+   configure.
 
 ### Runpod
 
@@ -61,12 +147,32 @@ to the created machines.
    catalog, pods and storage operations used by this service.
 2. Add the contents of `~/.ssh/gpu-lease.pub` to the account's SSH public keys.
    Set `RUNPOD_API_KEY` and `GPU_LEASE_RUNPOD_SSH_PRIVATE_KEY` in `.env`.
-3. Set `GPU_LEASE_STUDIO_RUNPOD_IMAGE` to a Runpod-compatible CUDA Ubuntu
+3. Set `GPU_LEASE_BASE_RUNPOD_IMAGE` to a Runpod-compatible CUDA Ubuntu
    container image with `/bin/bash`, Python 3, OpenSSH server and Runpod
    `startSsh` support. It must support the workload's apt/sudo provisioning and
-   expose direct TCP SSH. Image compatibility has not been live-verified here;
-   test a short session before relying on it. The service uses Secure Cloud,
-   pod-local persistent storage and a host-key HTTP endpoint.
+   expose direct TCP SSH. The maintainer's installation has live-verified
+   `runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404` on an RTX 2000 Ada; other
+   images and account configurations still need a short verification session.
+   The service uses Secure Cloud, pod-local persistent storage and a host-key
+   HTTP endpoint.
+4. Minimum API capabilities: read the GPU catalog and account SSH keys;
+   read/create/delete Pods; read and delete network and global volumes; read
+   Serverless endpoints for attachment checks. No registry, template, or user
+   management is needed.
+
+### OpenRelay
+
+1. Activate billing, create an API key, and add `~/.ssh/gpu-lease.pub` to the
+   account. Record the SSH key IDs.
+2. Set `OPENRELAY_API_KEY`, `GPU_LEASE_OPENRELAY_SSH_PRIVATE_KEY`, and
+   `GPU_LEASE_OPENRELAY_SSH_KEY_IDS` (comma-separated). Optionally set
+   `GPU_LEASE_OPENRELAY_API_BASE_URL` and `GPU_LEASE_BASE_OPENRELAY_IMAGE`.
+3. Minimum API capabilities: read pod capacity; read/create/delete pods; read
+   VM detail and terminate VMs. The SSH key must already be registered; supply
+   its IDs.
+4. OpenRelay currently supports the L4 only. It is implemented but not yet
+   live-verified here; run a short session and confirm deletion before relying
+   on it.
 
 ## 3. Start and check
 
@@ -74,9 +180,14 @@ Load your edited file in the same shell and start the API and worker:
 
 ```sh
 set -a; . ./.env; set +a
-.venv/bin/gpu-lease capacity --workload studio-gpu
+.venv/bin/gpu-lease check
+.venv/bin/gpu-lease capacity --workload gpu-base
 .venv/bin/gpu-lease serve
 ```
+
+`check` is read-only; it reports API, SSH-key, image, and capacity status per
+provider. The first real launch and shutdown exercise the write/delete
+permissions.
 
 Check the capacity output's `errors` as well as `offers`: an empty offer list
 is not proof of working launch access. In another shell, load `.env` again and
@@ -84,7 +195,7 @@ check `curl http://127.0.0.1:8090/healthz`. For API calls, pass the bearer token
 For a real billable test, while the service is running:
 
 ```sh
-.venv/bin/gpu-lease launch --workload studio-gpu --purpose 'setup test' --providers hyperstack
+.venv/bin/gpu-lease launch --workload gpu-base --purpose 'setup test' --providers hyperstack
 .venv/bin/gpu-lease status SESSION_ID
 .venv/bin/gpu-lease mark-safe SESSION_ID --note 'test complete'
 .venv/bin/gpu-lease shutdown SESSION_ID

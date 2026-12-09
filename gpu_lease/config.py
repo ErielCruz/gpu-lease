@@ -15,6 +15,7 @@ from gpu_lease.providers.runpod import RunpodProvider
 
 DEFAULT_HYPERSTACK_IMAGE = "Ubuntu Server 24.04 LTS R570 CUDA 12.8 with Docker"
 DEFAULT_TTL_MINUTES = 180
+DEFAULT_EVENT_RETENTION_DAYS = 180
 DEFAULT_MAX_SESSIONS = 2
 DEFAULT_BIND = "127.0.0.1"
 DEFAULT_PORT = 8090
@@ -37,6 +38,7 @@ class Settings:
     enable_docs: bool = False
     log_level: str = "INFO"
     ttl_force: bool = False
+    event_retention_days: int = DEFAULT_EVENT_RETENTION_DAYS
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] | None = None) -> "Settings":
@@ -82,16 +84,13 @@ class Settings:
             providers["openrelay"] = ProviderSettings(
                 kind="openrelay",
                 account_ref=env.get("GPU_LEASE_OPENRELAY_ACCOUNT_REF", "default"),
-                image=env.get("GPU_LEASE_OPENRELAY_IMAGE") or env.get("STUDIO_OPENRELAY_IMAGE"),
+                image=env.get("GPU_LEASE_OPENRELAY_IMAGE"),
                 api_key=env["OPENRELAY_API_KEY"],
                 api_base_url=env.get("GPU_LEASE_OPENRELAY_API_BASE_URL"),
                 ssh_private_key=env.get("GPU_LEASE_OPENRELAY_SSH_PRIVATE_KEY"),
                 ssh_key_ids=tuple(
                     item.strip()
-                    for item in env.get(
-                        "GPU_LEASE_OPENRELAY_SSH_KEY_IDS",
-                        env.get("STUDIO_OPENRELAY_SSH_KEY_IDS", ""),
-                    ).split(",")
+                    for item in env.get("GPU_LEASE_OPENRELAY_SSH_KEY_IDS", "").split(",")
                     if item.strip()
                 ),
             )
@@ -99,7 +98,7 @@ class Settings:
             providers["runpod"] = ProviderSettings(
                 kind="runpod",
                 account_ref=env.get("GPU_LEASE_RUNPOD_ACCOUNT_REF", "default"),
-                image=env.get("GPU_LEASE_RUNPOD_IMAGE") or env.get("STUDIO_RUNPOD_IMAGE"),
+                image=env.get("GPU_LEASE_RUNPOD_IMAGE"),
                 api_key=env["RUNPOD_API_KEY"],
                 api_base_url=env.get("GPU_LEASE_RUNPOD_API_BASE_URL"),
                 ssh_private_key=env.get("GPU_LEASE_RUNPOD_SSH_PRIVATE_KEY"),
@@ -108,28 +107,20 @@ class Settings:
             providers["hyperstack"] = ProviderSettings(
                 kind="hyperstack",
                 account_ref=env.get("GPU_LEASE_HYPERSTACK_ACCOUNT_REF", "default"),
-                image=(
-                    env.get("GPU_LEASE_HYPERSTACK_IMAGE")
-                    or env.get("STUDIO_HYPERSTACK_IMAGE")
-                    or DEFAULT_HYPERSTACK_IMAGE
-                ),
+                image=env.get("GPU_LEASE_HYPERSTACK_IMAGE")
+                or DEFAULT_HYPERSTACK_IMAGE,
                 api_key=env["HYPERSTACK_API_KEY"],
                 api_base_url=env.get("GPU_LEASE_HYPERSTACK_API_BASE_URL"),
                 ssh_private_key=env.get("GPU_LEASE_HYPERSTACK_SSH_PRIVATE_KEY"),
-                environment=env.get("GPU_LEASE_HYPERSTACK_ENVIRONMENT")
-                or env.get("STUDIO_HYPERSTACK_ENVIRONMENT"),
-                region=env.get("GPU_LEASE_HYPERSTACK_REGION")
-                or env.get("STUDIO_HYPERSTACK_REGION")
-                or "NORWAY-1",
-                fallback_environment=env.get("GPU_LEASE_HYPERSTACK_FALLBACK_ENVIRONMENT")
-                or env.get("STUDIO_HYPERSTACK_FALLBACK_ENVIRONMENT"),
+                environment=env.get("GPU_LEASE_HYPERSTACK_ENVIRONMENT"),
+                region=env.get("GPU_LEASE_HYPERSTACK_REGION") or "NORWAY-1",
+                fallback_environment=env.get(
+                    "GPU_LEASE_HYPERSTACK_FALLBACK_ENVIRONMENT"
+                ),
                 fallback_region=env.get("GPU_LEASE_HYPERSTACK_FALLBACK_REGION")
-                or env.get("STUDIO_HYPERSTACK_FALLBACK_REGION")
                 or "CANADA-1",
-                ssh_key_name=env.get("GPU_LEASE_HYPERSTACK_SSH_KEY_NAME")
-                or env.get("STUDIO_HYPERSTACK_SSH_KEY_NAME"),
-                ssh_cidr=env.get("GPU_LEASE_HYPERSTACK_SSH_CIDR")
-                or env.get("STUDIO_HYPERSTACK_SSH_CIDR"),
+                ssh_key_name=env.get("GPU_LEASE_HYPERSTACK_SSH_KEY_NAME"),
+                ssh_cidr=env.get("GPU_LEASE_HYPERSTACK_SSH_CIDR"),
             )
 
         cors = tuple(
@@ -153,6 +144,12 @@ class Settings:
             enable_docs=_bool(env.get("GPU_LEASE_ENABLE_DOCS")),
             log_level=env.get("GPU_LEASE_LOG_LEVEL", "INFO").upper(),
             ttl_force=_bool(env.get("GPU_LEASE_TTL_FORCE")),
+            event_retention_days=_int(
+                env.get("GPU_LEASE_EVENT_RETENTION_DAYS"),
+                DEFAULT_EVENT_RETENTION_DAYS,
+                lower=0,
+                upper=3650,
+            ),
         )
 
     def provider_connectors(self, *, transport=None) -> dict[str, object]:

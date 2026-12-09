@@ -12,6 +12,7 @@ from gpu_lease.store import (
     IntentConflict,
     StateConflict,
     Store,
+    StoreError,
     USED_INTENT_MESSAGE,
 )
 
@@ -281,35 +282,44 @@ class StoreTests(unittest.TestCase):
             cursor = replay[-1]["id"]
             self.assertEqual(store.list_events(after_id=cursor), [])
 
-    def test_schema_v1_databases_migrate(self) -> None:
+    def test_fresh_database_is_v1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "db.sqlite3"
             store = Store(path)
             store.initialize()
             with store._connect() as connection:
-                connection.execute("ALTER TABLE sessions DROP COLUMN ttl_started_at")
-                connection.execute("PRAGMA user_version = 1")
-
-            migrated = Store(path)
-            migrated.initialize()
-            with migrated._connect() as connection:
-                columns = {
+                self.assertEqual(
+                    connection.execute("PRAGMA user_version").fetchone()[0], 1
+                )
+                session_columns = {
                     row["name"]
                     for row in connection.execute("PRAGMA table_info(sessions)")
                 }
-                self.assertIn("ttl_started_at", columns)
-                self.assertEqual(
-                    connection.execute("PRAGMA user_version").fetchone()[0], 2
-                )
-            intent = migrated.reserve_launch(
+                self.assertIn("ttl_started_at", session_columns)
+                event_columns = {
+                    row["name"]
+                    for row in connection.execute("PRAGMA table_info(events)")
+                }
+                self.assertIn("data", event_columns)
+            intent = store.reserve_launch(
                 workload="demo-desktop",
-                purpose="migrated",
+                purpose="fresh",
                 intent_id=str(uuid.uuid4()),
                 candidates=[candidate()],
                 ttl_seconds=3600,
                 volume_gb=100,
             )
-            self.assertIsNotNone(migrated.get_session(intent.session_id))
+            self.assertIsNotNone(store.get_session(intent.session_id))
+
+    def test_newer_database_schema_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "db.sqlite3"
+            store = Store(path)
+            store.initialize()
+            with store._connect() as connection:
+                connection.execute("PRAGMA user_version = 2")
+            with self.assertRaisesRegex(StoreError, "newer"):
+                Store(path).initialize()
 
     def test_ttl_requests_shutdown_but_does_not_force(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -561,6 +571,104 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(shutdown["inventory_expected"], 0)
             with self.assertRaises(StateConflict):
                 store.confirm_inventory("missing-shutdown", note="nope")
+
+    def test_event_data_is_allowlisted_and_bounded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite3")
+            store.initialize()
+            store.add_event(
+                session_id="s-1",
+                kind="test_event",
+                detail="safe human text",
+                now="2026-12-09T12:00:00+00:00",
+                data={
+                    "provider": "runpod",
+                    "workload": "gpu-base",
+                    "gpu_model": "RTX A4000",
+                    "hourly_rate": 0.24,
+                    "storage_count": 1,
+                    "storage_deleted": True,
+                    "reason_code": "pipeline_idle",
+                    "error_type": "ProviderError",
+                    "purpose": "private pipeline label",
+                    "remote_id": "pod-123",
+                    "host": "203.0.113.10",
+                    "path": "/home/eriel/private",
+                    "note": "sensitive note",
+                    "token": "secret-token",
+                    "nested": {"a": 1},
+                },
+            )
+            event = store.list_events(session_id="s-1")[0]
+            self.assertEqual(event["data"]["provider"], "runpod")
+            self.assertEqual(event["data"]["workload"], "gpu-base")
+            self.assertEqual(event["data"]["gpu_model"], "RTX A4000")
+            self.assertEqual(event["data"]["hourly_rate"], 0.24)
+            self.assertEqual(event["data"]["storage_count"], 1)
+            self.assertIs(event["data"]["storage_deleted"], True)
+            self.assertEqual(event["data"]["reason_code"], "pipeline_idle")
+            self.assertEqual(event["data"]["error_type"], "ProviderError")
+            for forbidden in (
+                "purpose",
+                "remote_id",
+                "host",
+                "path",
+                "note",
+                "token",
+                "nested",
+            ):
+                self.assertNotIn(forbidden, event["data"])
+
+            store.add_event(
+                session_id="s-1",
+                kind="test_event",
+                detail="unsafe values",
+                now="2026-12-09T12:00:01+00:00",
+                data={
+                    "error_type": "RuntimeError: secret message",
+                    "reason_code": "a personal note",
+                    "gpu_model": "GPU (secret)",
+                    "lease_expires_at": "not a timestamp",
+                },
+            )
+            event = store.list_events(session_id="s-1")[0]
+            self.assertEqual(event["data"]["error_type"], "Exception")
+            self.assertEqual(event["data"]["reason_code"], "other")
+            self.assertNotIn("gpu_model", event["data"])
+            self.assertNotIn("lease_expires_at", event["data"])
+
+    def test_event_retention_prunes_old_rows_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite3")
+            store.initialize()
+            store.add_event(
+                session_id="old",
+                kind="test_event",
+                detail="old",
+                now="2026-01-01T00:00:00+00:00",
+            )
+            store.add_event(
+                session_id="new",
+                kind="test_event",
+                detail="new",
+                now="2026-12-09T12:00:00+00:00",
+            )
+            self.assertEqual(
+                store.prune_events(
+                    retention_days=0, now="2026-12-09T12:00:00+00:00"
+                ),
+                0,
+            )
+            self.assertEqual(
+                store.prune_events(
+                    retention_days=30, now="2026-12-09T12:00:00+00:00"
+                ),
+                1,
+            )
+            self.assertEqual(
+                [event["session_id"] for event in store.list_events()],
+                ["new"],
+            )
 
 
 if __name__ == "__main__":

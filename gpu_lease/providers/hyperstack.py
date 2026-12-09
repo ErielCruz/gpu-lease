@@ -1,9 +1,9 @@
 """Hyperstack GPU virtual-machine adapter for the Core/Infrahub REST API.
 
-Hyperstack exposes full virtual machines rather than container pods. The
-manager uses an environment-scoped SSH key pair, an Ubuntu CUDA image, and the
-flavor's included root disk. All lifecycle policy (the two-resource limit,
-shutdown ordering, and storage evidence) remains in the shared manager.
+Hyperstack exposes full virtual machines rather than container pods. GPU Lease
+uses an environment-scoped SSH key pair, an Ubuntu CUDA image, and the flavor's
+included root disk. All lifecycle policy (the two-resource limit, shutdown
+ordering, and storage evidence) remains in the GPU Lease control plane.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from gpu_lease.providers.base import (
     JsonApiClient,
     LaunchSpec,
     ProviderCapabilities,
+    ProviderCheck,
     ProviderError,
     ProviderErrorKind,
     ProviderPod,
@@ -34,9 +35,9 @@ DEFAULT_BASE_URL = "https://infrahub-api.nexgencloud.com/v1"
 DEFAULT_REGION = "NORWAY-1"
 DEFAULT_IMAGE = "Ubuntu Server 24.04 LTS R570 CUDA 12.8"
 ROOT_DISK_GB = 100
-HOSTKEY_MARKER = "STUDIO_HOSTKEY="
-HOSTKEY_BEGIN = "STUDIO_HOSTKEY_BEGIN"
-HOSTKEY_END = "STUDIO_HOSTKEY_END"
+HOSTKEY_MARKER = "GPU_LEASE_HOSTKEY="
+HOSTKEY_BEGIN = "GPU_LEASE_HOSTKEY_BEGIN"
+HOSTKEY_END = "GPU_LEASE_HOSTKEY_END"
 _PAGE_SIZE = 100
 _FLAVOR_TO_MODEL = {spec["flavor"]: name for name, spec in HYPERSTACK_FLAVORS.items()}
 
@@ -60,8 +61,8 @@ def _cloud_init() -> str:
             "    mkdir -p /workspace",
             "    if id -u ubuntu >/dev/null 2>&1; then chown ubuntu:ubuntu /workspace; fi",
             "    key=$(cat /etc/ssh/ssh_host_ed25519_key.pub)",
-            "    { echo STUDIO_HOSTKEY_BEGIN; echo \"STUDIO_HOSTKEY=$key\"; echo STUDIO_HOSTKEY_END; } > /dev/ttyS0 || true",
-            "    printf 'STUDIO_HOSTKEY=%s\\n' \"$key\" >> /var/log/cloud-init-output.log",
+            "    { echo GPU_LEASE_HOSTKEY_BEGIN; echo \"GPU_LEASE_HOSTKEY=$key\"; echo GPU_LEASE_HOSTKEY_END; } > /dev/ttyS0 || true",
+            "    printf 'GPU_LEASE_HOSTKEY=%s\\n' \"$key\" >> /var/log/cloud-init-output.log",
             "",
         )
     )
@@ -143,6 +144,50 @@ class HyperstackProvider(JsonApiClient):
                 "Native jobs that require runuser need a root SSH account and are not supported here.",
                 "RTX A4000 is in NORWAY-1; RTX A6000 is the CANADA-1 fallback. Both have intermittent stock.",
             ),
+        )
+
+    def check(self, image: str | None = None) -> ProviderCheck:
+        """Read-only API/config preflight; never creates or deletes resources."""
+        notes: list[str] = []
+        api_ok = False
+        offers = 0
+        try:
+            items = self.capacity()
+            offers = sum(1 for item in items if item.available is True)
+            api_ok = True
+        except ProviderError as exc:
+            notes.append(f"API: {exc}")
+
+        image_ok: bool | None = None
+        ssh_key_ok = False
+        environment = None
+        try:
+            environment = self._environment(
+                self.environment, self.region, required=False
+            )
+        except ProviderError as exc:
+            notes.append(f"environment: {exc}")
+        env_name = str((environment or {}).get("name") or self.environment or "")
+        env_region = str((environment or {}).get("region") or self.region or "")
+        if not env_name:
+            notes.append("environment: no Hyperstack environment configured")
+        else:
+            try:
+                self._ensure_ssh_key(env_name)
+                ssh_key_ok = True
+            except ProviderError as exc:
+                notes.append(f"SSH key: {exc}")
+            try:
+                self._ensure_image(env_region)
+                image_ok = True
+            except ProviderError as exc:
+                notes.append(f"image: {exc}")
+        if not self.ssh_cidr:
+            notes.append("SSH CIDR: GPU_LEASE_HYPERSTACK_SSH_CIDR is not configured")
+        if image and self.image and image != self.image:
+            notes.append("workload image differs from the provider image; provider image is used for launch")
+        return ProviderCheck(
+            self.kind, api_ok, ssh_key_ok, offers, image_ok=image_ok, notes=tuple(notes)
         )
 
     # ------------------------------------------------------------------ helpers
@@ -490,7 +535,7 @@ class HyperstackProvider(JsonApiClient):
                 },
             ],
             "user_data": base64.b64encode(_cloud_init().encode("utf-8")).decode("ascii"),
-            "labels": ["studio-manager"],
+            "labels": ["gpu-lease"],
         }
         try:
             payload = self.request_json(

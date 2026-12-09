@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from gpu_lease.config import Settings
-from gpu_lease.kernel import Kernel, KernelError, NoCapacity
+from gpu_lease.kernel import Kernel, KernelError, NoCapacity, UnknownWorkload
 from gpu_lease.models import LaunchRequest
 from gpu_lease.providers.base import ProviderError
 from gpu_lease.store import (
@@ -163,6 +163,13 @@ def create_app(kernel: Kernel, store: Store, settings: Settings) -> FastAPI:
         return JSONResponse(
             {"error": {"code": "capacity", "message": str(exc)}},
             status_code=409,
+        )
+
+    @app.exception_handler(UnknownWorkload)
+    async def unknown_workload(_request: Request, exc: UnknownWorkload):
+        return JSONResponse(
+            {"error": {"code": "not_found", "message": str(exc)}},
+            status_code=404,
         )
 
     @app.exception_handler(KernelError)
