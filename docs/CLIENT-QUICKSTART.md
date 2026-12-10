@@ -45,6 +45,10 @@ curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
 Keep `purpose` generic; it is stored in the lease database. Do not put client
 names, filenames, or personal data there.
 
+`ttl_minutes` is a **fail-closed safety cap**, not the expected run duration and
+not an idle timeout. Renew while work is active and shut down explicitly when it
+is done.
+
 Save the returned `session_id` and poll until `running`:
 
 ```sh
@@ -117,7 +121,7 @@ runuser -u "$OWNER" -- "$PYTHON" -m pip install ...
 runuser -u "$OWNER" -- "$PYTHON" your_job.py ...
 ```
 
-## 5. Keep the lease alive
+## 5. Signal activity (renew while working)
 
 The lease window starts when the session is `running`. Renew while working:
 
@@ -126,13 +130,17 @@ curl -sS -X POST -H "$AUTH" \
   "$GPU_LEASE_API_URL/v1/sessions/$SESSION_ID/renew"
 ```
 
-If renewals stop, the service auto-releases through the fail-closed shutdown.
 The client's renewals are the activity signal; there is no separate idle
-detection in the lease.
+detection in the lease. Workflow idleness — an editor, a photo pipeline, a
+training job, anything else — is the client's to detect. When work is idle or
+done, request shutdown. If renewals stop because the client died or wedged, the
+service auto-releases through the fail-closed shutdown; that window is a
+backstop, not the normal end of work.
 
 ## 6. Collect outputs, mark safe, and shut down
 
-Keep the mark-safe note generic; it is stored in the lease database.
+An explicit shutdown is the **normal termination path** when work is done. Keep
+the mark-safe note generic; it is stored in the lease database.
 
 ```sh
 curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \

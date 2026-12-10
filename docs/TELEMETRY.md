@@ -31,11 +31,15 @@ Only these keys can be persisted in `data`:
   `independent_deleted_count`, `command_count`, `force`, `safety_ok`,
   `inventory_complete`, `storage_deleted`, `absence_confirmed`, `ready`
 - **Failure:** `error_type` (exception class only, never the message) and
-  `reason_code` (mapped to `owner_request`, `editor_idle_timeout`,
-  `idle_default`, `max_session_lifetime`, `pipeline_idle`,
-  `pipeline_provision_failed`, `pipeline_setup_needs_attention`,
-  `pipeline_stopped`, `scheduled`, `ttl`, `capacity`, `test`, `manual`,
-  `owner_cancel`, or `other`)
+  `reason_code`, a bounded label. Client-reported intent labels
+  (`owner_request`, `owner_cancel`, `editor_idle_timeout`, `idle_default`,
+  `max_session_lifetime`, `pipeline_idle`, `pipeline_provision_failed`,
+  `pipeline_setup_needs_attention`, `pipeline_stopped`, `scheduled`, `test`,
+  `manual`) record why the client acted. Lease-emitted labels (`ttl`,
+  `capacity`) mark a backstop the client did not request. GPU Lease never
+  determines workflow idleness: it records the client's label and does not act
+  on it beyond the shutdown. Unknown labels become `other`. See
+  [ownership](OWNERSHIP.md).
 
 Enforcement at write time: unknown keys and nested values are dropped; strings
 are bounded and must match safe patterns; numbers must be finite and are

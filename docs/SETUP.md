@@ -105,6 +105,11 @@ to the created machines. Lifecycle events are local only; set
 `GPU_LEASE_EVENT_RETENTION_DAYS` if you need a different retention window
 (default 180; `0` keeps events forever). See [telemetry](TELEMETRY.md).
 
+`GPU_LEASE_DEFAULT_TTL_MINUTES` is the fail-closed backstop for a client that
+stops renewing. It is not a recommended session length or an idle policy:
+clients renew while active and request shutdown when done. See the
+[lifecycle contract](../README.md#lifecycle-notes).
+
 ## 2. Configure at least one provider
 
 Grant the API key only the capabilities listed below. If your provider supports

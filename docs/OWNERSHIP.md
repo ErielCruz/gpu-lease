@@ -53,7 +53,9 @@ do with the machine.
 - the meaning of activity: what counts as "in use" (jobs, editor heartbeats,
   activity leases) is client knowledge. The client reports it as window
   renewals; this service enforces the window and auto-releases unrenewed
-  machines
+  machines. GPU Lease does not infer idleness for a photo pipeline, a browser
+  editor, a training job, or any other process. The normal end of work is an
+  explicit client `shutdown`; the window is the fail-closed backstop
 - client-specific vocabulary, policy, or business rules
 
 ## Client boundary

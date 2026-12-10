@@ -21,8 +21,9 @@ client or workload plugin.
   adoption of operator-created resources, and create reconciliation.
 - SSH host-key enrollment and pinning; generic machine readiness through the
   built-in `gpu-base` workload and optional trusted plugins.
-- Renewable time-limited leases, durable SQLite state, restart recovery, and a
-  worker lock for one worker per data directory.
+- Renewable time-limited leases (the client renews while active; the window is a
+  fail-closed backstop), durable SQLite state, restart recovery, and a worker
+  lock for one worker per data directory.
 - Fail-closed shutdown with workspace safety, storage inventory, deletion
   evidence, and absence confirmation.
 - Local lifecycle telemetry with structured, allowlisted data and retention.
@@ -142,6 +143,14 @@ usernames, notes, filenames, or free-form errors. Retention defaults to 180
 days. See [telemetry](docs/TELEMETRY.md).
 
 ## Lifecycle notes
+
+**The workload owns liveness.** A client renews while it is active and requests
+`shutdown` when it is done or idle. The lease window is a **fail-closed
+backstop** for a client that died, wedged, or stopped renewing; it is not an idle
+policy and not the intended way to end normal work. `GPU_LEASE_DEFAULT_TTL_MINUTES`
+is a safety cap, not a recommended session length. GPU Lease is
+workflow-agnostic: only the client knows whether a photo pipeline, editor,
+training job, or any other process is still in use.
 
 - The lease window starts when the session is ready, slides on `/renew`, and
   auto-releases through the fail-closed shutdown when renewals stop.

@@ -82,6 +82,9 @@ console screenshots in a report.
   inventory or absence check. Always confirm the provider console after testing.
 - TTL expiry uses the same safety gate unless `GPU_LEASE_TTL_FORCE=1` is set.
   Treat that setting as destructive.
+- The TTL is a backstop for an unrenewed lease, not an idle policy. A client
+  that is still working must renew; a client that is done should shut down
+  explicitly.
 
 ## Containers
 
