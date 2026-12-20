@@ -3,11 +3,14 @@ from __future__ import annotations
 import tempfile
 import unittest
 import uuid
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from gpu_lease.config import Settings
 from gpu_lease.kernel import Kernel, KernelError
 from gpu_lease.models import LaunchRequest, ProviderSettings
+from gpu_lease.ssh import SSHError
 from gpu_lease.store import IntentConflict, Store
 from tests.fakes import FakeProvider, FakeWorkload
 
@@ -36,8 +39,19 @@ def make_settings(root: Path) -> Settings:
     )
 
 
-def make_kernel(root: Path, provider: FakeProvider, workload: FakeWorkload):
+def make_kernel(
+    root: Path,
+    provider: FakeProvider,
+    workload: FakeWorkload,
+    *,
+    provision_timeout_seconds: int | None = None,
+    clock=None,
+):
     settings = make_settings(root)
+    if provision_timeout_seconds is not None:
+        settings = replace(
+            settings, provision_timeout_seconds=provision_timeout_seconds
+        )
     store = Store(settings.database_path, max_sessions=settings.max_sessions)
     store.initialize()
     kernel = Kernel(
@@ -46,6 +60,7 @@ def make_kernel(root: Path, provider: FakeProvider, workload: FakeWorkload):
         providers={"hyperstack": provider},
         workloads={workload.name: workload},
         transport_factory=lambda *_: object(),
+        clock=clock,
     )
     return store, kernel
 
@@ -747,6 +762,118 @@ class KernelTests(unittest.TestCase):
                 )
             )
             self.assertTrue(intent.created)
+
+    def test_provider_error_fails_provisioning_and_releases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            provider = FakeProvider()
+            workload = FakeWorkload()
+            store, kernel = make_kernel(root, provider, workload)
+            intent = launch(kernel)
+            kernel.run_once()
+            self.assertEqual(store.get_session(intent.session_id)["state"], "starting")
+
+            provider.pods[0] = replace(
+                provider.pods[0],
+                state="failed",
+                raw_status="ERROR",
+                ssh=None,
+            )
+            kernel.run_once()
+
+            session = store.get_session(intent.session_id)
+            self.assertEqual(session["state"], "stopping")
+            self.assertIn("ERROR", session["failure_reason"])
+            shutdown = store.get_shutdown_for_session(intent.session_id)
+            self.assertEqual(shutdown["reason"], "provider_failure")
+
+            kernel.run_once()
+            kernel.run_once()
+            shutdown = store.get_shutdown_for_session(intent.session_id)
+            self.assertEqual(shutdown["state"], "awaiting_safety")
+            self.assertTrue(kernel.mark_safe(intent.session_id, "no workspace"))
+            kernel.run_once()
+            self.assertEqual(store.get_session(intent.session_id)["state"], "deleted")
+            self.assertTrue(provider.terminated)
+            events = store.list_events(session_id=intent.session_id)
+            kinds = [event["kind"] for event in events]
+            self.assertIn("provision_failed", kinds)
+            self.assertIn("shutdown_completed", kinds)
+
+    def test_stuck_boot_times_out_with_provider_status_and_releases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = [datetime(2026, 12, 20, 2, 0, tzinfo=timezone.utc)]
+            provider = FakeProvider()
+            provider.connection_ready = False
+            workload = FakeWorkload()
+            store, kernel = make_kernel(
+                root,
+                provider,
+                workload,
+                provision_timeout_seconds=600,
+                clock=lambda: clock[0],
+            )
+            intent = launch(kernel)
+            kernel.run_once()
+            self.assertEqual(store.get_session(intent.session_id)["state"], "starting")
+
+            provider.pods[0] = replace(
+                provider.pods[0],
+                state="starting",
+                raw_status="BUILD",
+                ssh=None,
+                evidence={"floating_ip_status": "ATTACHING"},
+            )
+            kernel.run_once()
+            command = store.get_latest_command(intent.session_id, "provision")
+            self.assertEqual(command["state"], "pending")
+            self.assertIn("BUILD", command["last_error"])
+            self.assertIn("ATTACHING", command["last_error"])
+
+            clock[0] += timedelta(seconds=601)
+            kernel.run_once()
+
+            session = store.get_session(intent.session_id)
+            self.assertEqual(session["state"], "stopping")
+            self.assertIn("600 seconds", session["failure_reason"])
+            self.assertIn("BUILD", session["failure_reason"])
+            shutdown = store.get_shutdown_for_session(intent.session_id)
+            self.assertEqual(shutdown["reason"], "provision_timeout")
+
+    def test_transient_ssh_failure_is_retried_within_the_deadline(self) -> None:
+        class FlakyWorkload(FakeWorkload):
+            attempts = 0
+
+            def provision(self, ctx, transport):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise SSHError("remote command timed out after 300s")
+                return super().provision(ctx, transport)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = [datetime(2026, 12, 20, 2, 0, tzinfo=timezone.utc)]
+            provider = FakeProvider()
+            workload = FlakyWorkload()
+            store, kernel = make_kernel(root, provider, workload, clock=lambda: clock[0])
+            intent = launch(kernel)
+            kernel.run_once()
+            self.assertEqual(store.get_session(intent.session_id)["state"], "starting")
+
+            # sshd can lag RUNNING; the first SSH attempt fails. That must be
+            # a retryable state, not a permanent provisioning failure.
+            kernel.run_once()
+            session = store.get_session(intent.session_id)
+            self.assertEqual(session["state"], "starting")
+            command = store.get_latest_command(intent.session_id, "provision")
+            self.assertEqual(command["state"], "pending")
+            self.assertIn("SSHError", command["last_error"])
+
+            clock[0] += timedelta(seconds=31)
+            kernel.run_once()
+            self.assertEqual(store.get_session(intent.session_id)["state"], "running")
+            self.assertEqual(workload.provisioned, 1)
 
     def test_hyperstack_misconfig_blocks_hyperstack_launch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

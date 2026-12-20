@@ -117,6 +117,8 @@ _EVENT_REASON_CODES = frozenset(
         "pipeline_provision_failed",
         "pipeline_setup_needs_attention",
         "pipeline_stopped",
+        "provision_timeout",
+        "provider_failure",
         "scheduled",
         "ttl",
         "capacity",

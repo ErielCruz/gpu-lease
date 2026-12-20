@@ -10,7 +10,8 @@ workflow content.
 `gpu-base` is the only built-in workload and is deliberately generic:
 
 - checks the GPU driver and required tools
-- installs base OS tooling (git, curl, CA certificates, Python venv/pip)
+- installs base OS tooling (git, curl, CA certificates, Python venv/pip), waiting
+  out the first-boot dpkg lock that `unattended-upgrades` can hold
 - creates an unprivileged job owner
 - creates a job root and an owner-only base venv
 - makes `/workspace` writable

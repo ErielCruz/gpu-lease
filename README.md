@@ -27,8 +27,13 @@ client or workload plugin.
 - Fail-closed shutdown with workspace safety, storage inventory, deletion
   evidence, and absence confirmation.
 - Local lifecycle telemetry with structured, allowlisted data and retention.
+- A bounded boot watchdog: a machine that never publishes SSH, or whose
+  provider reports a terminal state, fails with a recorded reason and is
+  released instead of polling forever.
 - CLI and bearer-token HTTP API; OpenAPI docs and CORS are opt-in. Bind defaults
   to loopback; any private interface works, and Tailscale is optional.
+- A separate stdio MCP server for AI clients, a thin HTTP client that never
+  holds provider credentials.
 
 Provider coverage, prices, and limits vary. Always check the provider console
 after a test.
@@ -47,6 +52,7 @@ Python 3.12. HTTP edge: FastAPI + Pydantic. Worker: plain Python and SQLite.
 
 - [Installation and provider setup](docs/SETUP.md)
 - [Client quickstart](docs/CLIENT-QUICKSTART.md)
+- [MCP for AI clients](docs/MCP.md)
 - [Upgrading and database schema V1](docs/UPGRADING.md)
 - [Workloads and the plugin protocol](docs/WORKLOADS.md)
 - [Telemetry, retention, and privacy](docs/TELEMETRY.md)
@@ -135,6 +141,23 @@ is an example and must be customized.
 | POST | `/v1/sessions/{id}/abandon` | release a session with no remote resource |
 | GET | `/v1/events` | durable lifecycle events; `after_id` cursor |
 
+## MCP
+
+The repository ships a local stdio MCP server in a separate process. It is a
+thin HTTP client: it needs only the API URL and bearer token, never provider
+credentials or SSH keys.
+
+```sh
+.venv/bin/pip install -e '.[mcp]'
+GPU_LEASE_API_URL=http://127.0.0.1:8090 \
+GPU_LEASE_API_TOKEN="$GPU_LEASE_API_TOKEN" \
+.venv/bin/gpu-lease-mcp
+```
+
+Tools cover health, providers, capacity, sessions, SSH facts, events, launch,
+adopt, renew, mark-safe, and the shutdown/recovery operations. Point any MCP
+client at the command, scoped to a trusted network. See [MCP](docs/MCP.md).
+
 ## Telemetry and privacy
 
 Events are stored locally with an allowlist: resource facts, durations, costs,
@@ -154,6 +177,13 @@ training job, or any other process is still in use.
 
 - The lease window starts when the session is ready, slides on `/renew`, and
   auto-releases through the fail-closed shutdown when renewals stop.
+- A bound machine must become SSH-ready within
+  `GPU_LEASE_PROVISION_TIMEOUT_SECONDS` (default 600). If the provider reports
+  `ERROR`, `TERMINATED`, or `STOPPED`, or the deadline passes while the machine
+  is still building, the session records a `failure_reason`, emits
+  `provision_failed`, and requests shutdown. This prevents a provider-side stuck
+  boot from leaving a client waiting in `starting`. Healthy Hyperstack boots
+  have taken up to about six minutes; adjust the timeout for slower providers.
 - Replaying a live launch `intent_id` returns the same session. Replaying a
   consumed intent returns `409`; issue a new one.
 - TTL expiry requests shutdown; the safety gate still applies unless

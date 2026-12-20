@@ -17,9 +17,11 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["httpx>=0.27,<1"]
+mcp = ["mcp>=2.0,<3"]
 
 [project.scripts]
 gpu-lease = "gpu_lease.cli:main"
+gpu-lease-mcp = "gpu_lease.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["gpu_lease*"]

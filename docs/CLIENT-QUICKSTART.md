@@ -1,7 +1,8 @@
 # Client quickstart: lease a machine and run your own workload
 
 Any client that can call HTTP and SSH can use the lease. The studio manager is
-just one example.
+just one example. AI clients that prefer MCP can use the bundled stdio server;
+see [MCP](MCP.md).
 
 ## Setup
 
@@ -49,17 +50,29 @@ names, filenames, or personal data there.
 not an idle timeout. Renew while work is active and shut down explicitly when it
 is done.
 
-Save the returned `session_id` and poll until `running`:
+Save the returned `session_id` and poll until `running`, or until the lease
+reports a failure and releases the machine:
 
 ```sh
 SESSION_ID='...'
-STATUS=$(curl -sS -H "$AUTH" "$GPU_LEASE_API_URL/v1/sessions/$SESSION_ID")
-until [ "$(echo "$STATUS" | jq -r '.session.state')" = "running" ]; do
-  sleep 10
+while :; do
   STATUS=$(curl -sS -H "$AUTH" "$GPU_LEASE_API_URL/v1/sessions/$SESSION_ID")
+  STATE=$(echo "$STATUS" | jq -r '.session.state')
+  case "$STATE" in
+    running) break ;;
+    needs_attention|stopping|failed|deleted)
+      echo "$STATUS" | jq -r '.session.state, .session.failure_reason'
+      exit 1
+      ;;
+  esac
+  sleep 10
 done
 echo "$STATUS" | jq '.session.state, .ssh, .session.connection'
 ```
+
+A machine that never publishes SSH within `GPU_LEASE_PROVISION_TIMEOUT_SECONDS`
+(default 600) fails with a `failure_reason` naming the provider status and is
+released. Do not wait indefinitely on `starting`.
 
 ## 3. Trust the host key and connect
 

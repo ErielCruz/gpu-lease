@@ -28,6 +28,8 @@ class FakeProvider:
         self.uncertain_once = False
         self.terminated = False
         self.deleted_storage: list[str] = []
+        self.connection_ready = True
+        self.connection_override = None
 
     def capacity(self):
         return [
@@ -73,11 +75,13 @@ class FakeProvider:
         return next((pod for pod in self.pods if pod.provider_id == pod_id), None)
 
     def connection(self, pod_id: str):
+        if self.connection_override is not None:
+            return self.connection_override
         return SSHConnection(
             host="203.0.113.10",
             port=22,
             username="ubuntu",
-            ready=True,
+            ready=self.connection_ready,
             host_key_alias=f"hyperstack-{pod_id}",
         )
 

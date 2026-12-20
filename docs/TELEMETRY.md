@@ -36,7 +36,8 @@ Only these keys can be persisted in `data`:
   `max_session_lifetime`, `pipeline_idle`, `pipeline_provision_failed`,
   `pipeline_setup_needs_attention`, `pipeline_stopped`, `scheduled`, `test`,
   `manual`) record why the client acted. Lease-emitted labels (`ttl`,
-  `capacity`) mark a backstop the client did not request. GPU Lease never
+  `capacity`, `provision_timeout`, `provider_failure`) mark a backstop the
+  client did not request. GPU Lease never
   determines workflow idleness: it records the client's label and does not act
   on it beyond the shutdown. Unknown labels become `other`. See
   [ownership](OWNERSHIP.md).

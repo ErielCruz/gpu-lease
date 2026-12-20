@@ -15,7 +15,7 @@ WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY gpu_lease ./gpu_lease
 COPY . ./
-RUN pip install --no-cache-dir . && \
+RUN pip install --no-cache-dir ".[mcp]" && \
     if [ -d wheels ] && ls wheels/*.whl >/dev/null 2>&1; then pip install --no-cache-dir wheels/*.whl; fi
 
 ENV GPU_LEASE_BIND_HOST=0.0.0.0 \

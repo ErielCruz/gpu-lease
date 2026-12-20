@@ -43,6 +43,20 @@ class BindHostTests(unittest.TestCase):
                 {"GPU_LEASE_EVENT_RETENTION_DAYS": "3651"}
             )
 
+    def test_provision_timeout_defaults_and_bounds(self) -> None:
+        self.assertEqual(Settings.from_environment({}).provision_timeout_seconds, 600)
+        self.assertEqual(
+            Settings.from_environment(
+                {"GPU_LEASE_PROVISION_TIMEOUT_SECONDS": "900"}
+            ).provision_timeout_seconds,
+            900,
+        )
+        for invalid in ("59", "3601"):
+            with self.assertRaises(ValueError):
+                Settings.from_environment(
+                    {"GPU_LEASE_PROVISION_TIMEOUT_SECONDS": invalid}
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

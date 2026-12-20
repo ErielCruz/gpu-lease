@@ -191,6 +191,14 @@ class WorkloadTests(unittest.TestCase):
         self.assertIn("nvidia-smi", BOOTSTRAP)
         self.assertIn("useradd", BOOTSTRAP)
         self.assertIn("python3 -m venv", BOOTSTRAP)
+        # A first-boot unattended-upgrade can hold the dpkg lock; provisioning
+        # must wait for it instead of failing the machine permanently.
+        self.assertIn("Could not get lock", BOOTSTRAP)
+        self.assertIn("apt_get update -qq", BOOTSTRAP)
+        self.assertIn(
+            "apt_get install -y -qq git curl ca-certificates python3-venv python3-pip",
+            BOOTSTRAP,
+        )
 
     def test_job_root_is_owned_by_the_login_user_when_ssh_is_not_root(self) -> None:
         # On a non-root provider login the login user runs the jobs, so a

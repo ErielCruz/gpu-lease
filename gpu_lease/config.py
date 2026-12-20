@@ -15,6 +15,7 @@ from gpu_lease.providers.runpod import RunpodProvider
 
 DEFAULT_HYPERSTACK_IMAGE = "Ubuntu Server 24.04 LTS R570 CUDA 12.8 with Docker"
 DEFAULT_TTL_MINUTES = 180
+DEFAULT_PROVISION_TIMEOUT_SECONDS = 600
 DEFAULT_EVENT_RETENTION_DAYS = 180
 DEFAULT_MAX_SESSIONS = 2
 DEFAULT_BIND = "127.0.0.1"
@@ -39,6 +40,7 @@ class Settings:
     log_level: str = "INFO"
     ttl_force: bool = False
     event_retention_days: int = DEFAULT_EVENT_RETENTION_DAYS
+    provision_timeout_seconds: int = DEFAULT_PROVISION_TIMEOUT_SECONDS
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] | None = None) -> "Settings":
@@ -149,6 +151,12 @@ class Settings:
                 DEFAULT_EVENT_RETENTION_DAYS,
                 lower=0,
                 upper=3650,
+            ),
+            provision_timeout_seconds=_int(
+                env.get("GPU_LEASE_PROVISION_TIMEOUT_SECONDS"),
+                DEFAULT_PROVISION_TIMEOUT_SECONDS,
+                lower=60,
+                upper=3600,
             ),
         )
 

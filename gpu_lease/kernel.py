@@ -28,7 +28,7 @@ from gpu_lease.providers.base import (
     normalize_gpu_model,
     provider_gpu_id,
 )
-from gpu_lease.ssh import SSHTransport, ensure_host_key, pinned_host_key
+from gpu_lease.ssh import SSHError, SSHTransport, ensure_host_key, pinned_host_key
 from gpu_lease.store import (
     CommandClaim,
     IntentConflict,
@@ -1213,17 +1213,45 @@ class Kernel:
             )
             return
         try:
-            connection = provider.connection(session["remote_id"])
-        except Exception:
-            connection = None
+            pod = provider.inspect(session["remote_id"])
+            inspect_error: Exception | None = None
+        except Exception as exc:  # noqa: BLE001 - an API outage is not a terminal state
+            pod = None
+            inspect_error = exc
+        if pod is not None and pod.state in {"failed", "terminated", "stopped"}:
+            self._fail_provision(
+                claim,
+                session,
+                f"provider resource is {pod.raw_status or pod.state} before SSH became ready",
+                reason="provider_failure",
+                error_type="ProviderState",
+            )
+            return
+        if pod is None and inspect_error is None:
+            self._fail_provision(
+                claim,
+                session,
+                "provider resource disappeared before SSH became ready",
+                reason="provider_failure",
+                error_type="ProviderResourceMissing",
+            )
+            return
+
+        # Prefer the inspected pod's SSH facts; some adapters expose a
+        # connection independently of the pod list.
+        connection = pod.ssh if pod is not None else None
         if connection is None or not connection.ready:
-            self.store.finish_command(
-                claim.command_id,
-                claim.claim_token,
-                outcome="pending",
-                error="SSH is not ready yet",
-                next_at=_after(self._now(), 30),
-                now=self._now(),
+            try:
+                connection = provider.connection(session["remote_id"])
+            except Exception as exc:  # noqa: BLE001 - report, then keep polling
+                inspect_error = inspect_error or exc
+                connection = None
+        if connection is None or not connection.ready:
+            provider_detail = self._provider_status_detail(pod, inspect_error)
+            self._provision_not_ready(
+                claim,
+                session,
+                f"machine did not become SSH-ready ({provider_detail})",
             )
             return
         try:
@@ -1233,6 +1261,22 @@ class Kernel:
                 remote_id=session["remote_id"],
                 known_hosts=self.settings.ssh_known_hosts,
             )
+        except SSHError as exc:
+            text = str(exc)
+            if "host key is not available yet" in text.lower():
+                self._provision_not_ready(
+                    claim, session, "provider host key is not ready yet"
+                )
+                return
+            self._fail_provision(
+                claim,
+                session,
+                text,
+                reason="provider_failure",
+                error_type="SSHError",
+            )
+            return
+        try:
             transport = self.transport_factory(session["provider_kind"], session, connection)
             workload = self._workload(session["workload"])
             ctx = ProvisionContext(
@@ -1275,15 +1319,17 @@ class Kernel:
                     session.get("created_at"), self._now()
                 ),
             )
+        except SSHError:
+            # sshd can lag the provider's ACTIVE/RUNNING state by a few
+            # seconds. Treat a transport failure as "not ready yet" until the
+            # boot deadline instead of permanently failing a healthy machine.
+            self._provision_not_ready(
+                claim, session, "SSH transport is not ready yet (SSHError)"
+            )
         except Exception as exc:  # noqa: BLE001
             if "host key is not available yet" in str(exc).lower():
-                self.store.finish_command(
-                    claim.command_id,
-                    claim.claim_token,
-                    outcome="pending",
-                    error="provider host key is not ready yet",
-                    next_at=_after(self._now(), 30),
-                    now=self._now(),
+                self._provision_not_ready(
+                    claim, session, "provider host key is not ready yet"
                 )
                 return
             if self.store.get_active_shutdown_for_session(session["id"]) is not None:
@@ -1320,6 +1366,100 @@ class Kernel:
                     session.get("created_at"), self._now()
                 ),
             )
+
+    def _provision_not_ready(
+        self,
+        claim: CommandClaim,
+        session: Mapping[str, Any],
+        detail: str,
+    ) -> None:
+        """Retry a not-yet-ready machine until the bounded boot deadline."""
+        elapsed = _seconds_since(session.get("created_at"), self._now()) or 0
+        if elapsed >= self.settings.provision_timeout_seconds:
+            self._fail_provision(
+                claim,
+                session,
+                f"machine did not become SSH-ready within "
+                f"{self.settings.provision_timeout_seconds} seconds ({detail})",
+                reason="provision_timeout",
+                error_type="ProvisionTimeout",
+            )
+            return
+        self.store.finish_command(
+            claim.command_id,
+            claim.claim_token,
+            outcome="pending",
+            error=f"machine is not ready yet ({detail})",
+            next_at=_after(self._now(), 30),
+            now=self._now(),
+        )
+
+    def _fail_provision(
+        self,
+        claim: CommandClaim,
+        session: Mapping[str, Any],
+        detail: str,
+        *,
+        reason: str,
+        error_type: str,
+    ) -> None:
+        """Fail an unready session and release a machine that cannot be used.
+
+        Used for provider-side terminal states and the boot watchdog. The
+        failure reason remains on the session after release, so a client can
+        tell a stuck boot from a normal shutdown.
+        """
+        message = f"provisioning failed: {detail}"
+        if not self.store.mark_session_needs_attention(
+            session["id"], message, now=self._now()
+        ):
+            return
+        try:
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="failed",
+                error=message[:2000],
+                now=self._now(),
+            )
+        except Exception:  # noqa: BLE001 - terminal state won the race
+            pass
+        self._event(
+            session["id"],
+            "provision_failed",
+            "provisioning failed",
+            phase="provision",
+            outcome="failure",
+            state="needs_attention",
+            workload=session["workload"],
+            provider=session["provider_kind"],
+            error_type=error_type,
+            provision_seconds=_seconds_since(session.get("created_at"), self._now()),
+        )
+        try:
+            self.request_shutdown(
+                session["id"], reason=reason, force=False, forced_by=None
+            )
+        except Exception:  # noqa: BLE001 - the failure is already durable
+            _logger.exception(
+                "could not release the unready session %s", session["id"]
+            )
+
+    @staticmethod
+    def _provider_status_detail(
+        pod: Any, inspect_error: Exception | None
+    ) -> str:
+        if pod is None:
+            if inspect_error is not None:
+                return f"provider lookup failed ({type(inspect_error).__name__})"
+            return "provider resource is absent"
+        status = pod.raw_status or pod.state or "unknown"
+        detail = f"provider status {status}"
+        if isinstance(pod.evidence, Mapping):
+            floating = pod.evidence.get("floating_ip_status")
+            if isinstance(floating, str) and floating.strip():
+                detail += f", floating IP {floating.strip()}"
+        return detail
 
     # --------------------------------------------------------------- shutdown
 

@@ -110,6 +110,11 @@ stops renewing. It is not a recommended session length or an idle policy:
 clients renew while active and request shutdown when done. See the
 [lifecycle contract](../README.md#lifecycle-notes).
 
+`GPU_LEASE_PROVISION_TIMEOUT_SECONDS` bounds the wait for SSH readiness
+(default 600; 60–3600). A provider-side stuck boot fails with a recorded reason
+and is released instead of polling forever. A healthy Hyperstack boot has taken
+up to about six minutes.
+
 ## 2. Configure at least one provider
 
 Grant the API key only the capabilities listed below. If your provider supports
@@ -217,3 +222,18 @@ group, working directory, environment file and executable paths, ensure the
 service account can read the key and write the data directory, then install and
 start it using your system's systemd procedures. Protect the environment file
 and keep backups of the SQLite database and known-hosts data.
+
+## 4. Optional: MCP for AI clients
+
+The MCP server is a separate stdio process and a thin HTTP client. Install the
+optional SDK, then point an MCP client at the command:
+
+```sh
+.venv/bin/pip install -e '.[mcp]'
+GPU_LEASE_API_URL=http://127.0.0.1:8090 \
+GPU_LEASE_API_TOKEN="$GPU_LEASE_API_TOKEN" \
+.venv/bin/gpu-lease-mcp
+```
+
+It needs only the API URL and token; provider keys and SSH private keys stay in
+the service. See [MCP](MCP.md) for tools and client configuration.

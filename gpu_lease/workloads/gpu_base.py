@@ -56,10 +56,33 @@ done
 # Generic tools a workflow environment is likely to need (git to fetch sources,
 # curl to download assets, a Python venv/pip to install into). Workflow-specific
 # packages are the client's concern.
+#
+# Fresh cloud images often start unattended-upgrades before the first SSH, and
+# that process can hold the dpkg frontend lock for a minute or two. A single
+# apt-get call used to fail provisioning with "Could not get lock"; wait for the
+# lock instead of treating it as a permanent machine failure.
 if command -v apt-get >/dev/null 2>&1; then
-    sudo -n apt-get update -qq
-    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \\
-        git curl ca-certificates python3-venv python3-pip
+    apt_get() {
+        local output
+        for attempt in 1 2 3 4 5 6; do
+            if output=$(sudo -n env DEBIAN_FRONTEND=noninteractive apt-get "$@" 2>&1); then
+                return 0
+            fi
+            case "$output" in
+                *"Could not get lock"*|*"Unable to acquire the dpkg frontend lock"*|*"is another process using it"*)
+                    sleep 10
+                    ;;
+                *)
+                    printf '%s\\n' "$output" >&2
+                    return 1
+                    ;;
+            esac
+        done
+        printf '%s\\n' "apt-get is still waiting for the package lock" >&2
+        return 1
+    }
+    apt_get update -qq
+    apt_get install -y -qq git curl ca-certificates python3-venv python3-pip
 fi
 
 # --- job owner and job root -------------------------------------------
