@@ -160,6 +160,7 @@ class CommandClaim:
     payload: dict[str, Any]
     claim_token: str
     attempts: int
+    created_at: str
 
 
 @dataclass(frozen=True)
@@ -537,6 +538,7 @@ class Store:
                 payload=json.loads(row["payload"]),
                 claim_token=token,
                 attempts=int(row["attempts"]) + 1,
+                created_at=row["created_at"],
             )
 
     def finish_command(
@@ -609,7 +611,7 @@ class Store:
                 """SELECT id FROM commands
                    WHERE session_id = ? AND kind = ?
                      AND state IN ('pending','claimed','reconciliation_required')
-                   ORDER BY created_at DESC LIMIT 1""",
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1""",
                 (session_id, kind),
             ).fetchone()
             if existing is not None:
@@ -663,7 +665,7 @@ class Store:
         with self._connect() as connection:
             row = connection.execute(
                 """SELECT * FROM commands WHERE session_id = ? AND kind = ?
-                   ORDER BY created_at DESC LIMIT 1""",
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1""",
                 (session_id, kind),
             ).fetchone()
             return _row(row) if row is not None else None
@@ -855,6 +857,47 @@ class Store:
             )
             return cursor.rowcount == 1
 
+    def reset_session_for_relaunch(
+        self, session_id: str, *, now: str | None = None
+    ) -> bool:
+        """Clear a failed, never-ready binding so a fresh create can replace it.
+
+        The caller must have confirmed the old provider resource is absent. The
+        reservation returns to ``reserved`` so the next launch command can bind
+        the replacement machine to the same session.
+        """
+        timestamp = now or self.now()
+        with self._transaction() as connection:
+            session = connection.execute(
+                "SELECT state, remote_id FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if session is None:
+                raise StateConflict("session does not exist")
+            active = connection.execute(
+                """SELECT 1 FROM shutdowns WHERE session_id = ?
+                   AND state NOT IN ('completed','cancelled') LIMIT 1""",
+                (session_id,),
+            ).fetchone()
+            if active is not None:
+                return False
+            cursor = connection.execute(
+                """UPDATE sessions
+                   SET remote_id = NULL, connection_json = NULL,
+                       state = 'reserved', failure_reason = NULL,
+                       ttl_started_at = NULL, updated_at = ?
+                   WHERE id = ? AND remote_id IS NOT NULL
+                     AND state IN ('starting','needs_attention')""",
+                (timestamp, session_id),
+            )
+            if cursor.rowcount != 1:
+                return False
+            connection.execute(
+                """UPDATE reservations SET state = 'reserved', updated_at = ?
+                   WHERE session_id = ? AND state = 'bound'""",
+                (timestamp, session_id),
+            )
+            return True
+
     def set_session_running(
         self,
         session_id: str,
@@ -949,7 +992,7 @@ class Store:
             launch = connection.execute(
                 """SELECT state, payload FROM commands
                    WHERE session_id = ? AND kind = 'launch'
-                   ORDER BY created_at DESC LIMIT 1""",
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1""",
                 (session_id,),
             ).fetchone()
             if launch is not None:
@@ -1266,7 +1309,7 @@ class Store:
         with self._connect() as connection:
             row = connection.execute(
                 """SELECT * FROM shutdowns WHERE session_id = ?
-                   ORDER BY created_at DESC LIMIT 1""",
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1""",
                 (session_id,),
             ).fetchone()
             return _row(row) if row is not None else None
@@ -1276,7 +1319,7 @@ class Store:
             row = connection.execute(
                 """SELECT * FROM shutdowns WHERE session_id = ?
                    AND state NOT IN ('completed','cancelled')
-                   ORDER BY created_at DESC LIMIT 1""",
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1""",
                 (session_id,),
             ).fetchone()
             return _row(row) if row is not None else None

@@ -110,10 +110,12 @@ stops renewing. It is not a recommended session length or an idle policy:
 clients renew while active and request shutdown when done. See the
 [lifecycle contract](../README.md#lifecycle-notes).
 
-`GPU_LEASE_PROVISION_TIMEOUT_SECONDS` bounds the wait for SSH readiness
-(default 600; 60–3600). A provider-side stuck boot fails with a recorded reason
-and is released instead of polling forever. A healthy Hyperstack boot has taken
-up to about six minutes.
+`GPU_LEASE_PROVISION_TIMEOUT_SECONDS` bounds each wait for SSH readiness
+(default 600; 60–3600). A machine that reports `ERROR`, `TERMINATED`, `STOPPED`,
+or disappears before SSH is released and the same GPU is retried, up to 3 boot
+attempts, before the plan moves to the next candidate. A machine that stays
+building past the deadline fails without a retry. A healthy Hyperstack boot has
+taken up to about six minutes.
 
 ## 2. Configure at least one provider
 

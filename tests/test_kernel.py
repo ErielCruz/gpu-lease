@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 import uuid
@@ -10,6 +11,7 @@ from pathlib import Path
 from gpu_lease.config import Settings
 from gpu_lease.kernel import Kernel, KernelError
 from gpu_lease.models import LaunchRequest, ProviderSettings
+from gpu_lease.providers.base import CapacityItem
 from gpu_lease.ssh import SSHError
 from gpu_lease.store import IntentConflict, Store
 from tests.fakes import FakeProvider, FakeWorkload
@@ -763,42 +765,212 @@ class KernelTests(unittest.TestCase):
             )
             self.assertTrue(intent.created)
 
-    def test_provider_error_fails_provisioning_and_releases(self) -> None:
+    def test_provider_error_relaunches_the_same_candidate(self) -> None:
+        class FlakyBootProvider(FakeProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.create_count = 0
+                self.terminated_ids: list[str] = []
+
+            def create(self, spec, *, idempotency_key=None):
+                pod = super().create(spec, idempotency_key=idempotency_key)
+                self.create_count += 1
+                pod = replace(
+                    pod,
+                    provider_id=f"vm-{self.create_count}",
+                    state="starting",
+                    raw_status="CREATING",
+                    ssh=None,
+                )
+                self.pods = [pod]
+                self.created[-1] = pod
+                return pod
+
+            def inspect(self, pod_id: str):
+                pod = super().inspect(pod_id)
+                if pod is None:
+                    return None
+                number = int(pod.provider_id.rsplit("-", 1)[1])
+                if number == 1:
+                    return replace(
+                        pod, state="failed", raw_status="ERROR", ssh=None
+                    )
+                return replace(
+                    pod, state="running", raw_status="ACTIVE", ssh=None
+                )
+
+            def terminate(self, pod_id: str):
+                self.terminated_ids.append(pod_id)
+                return super().terminate(pod_id)
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            provider = FakeProvider()
+            provider = FlakyBootProvider()
             workload = FakeWorkload()
             store, kernel = make_kernel(root, provider, workload)
             intent = launch(kernel)
-            kernel.run_once()
-            self.assertEqual(store.get_session(intent.session_id)["state"], "starting")
-
-            provider.pods[0] = replace(
-                provider.pods[0],
-                state="failed",
-                raw_status="ERROR",
-                ssh=None,
-            )
-            kernel.run_once()
+            for _ in range(12):
+                kernel.run_once()
 
             session = store.get_session(intent.session_id)
-            self.assertEqual(session["state"], "stopping")
-            self.assertIn("ERROR", session["failure_reason"])
-            shutdown = store.get_shutdown_for_session(intent.session_id)
-            self.assertEqual(shutdown["reason"], "provider_failure")
-
-            kernel.run_once()
-            kernel.run_once()
-            shutdown = store.get_shutdown_for_session(intent.session_id)
-            self.assertEqual(shutdown["state"], "awaiting_safety")
-            self.assertTrue(kernel.mark_safe(intent.session_id, "no workspace"))
-            kernel.run_once()
-            self.assertEqual(store.get_session(intent.session_id)["state"], "deleted")
-            self.assertTrue(provider.terminated)
+            self.assertEqual(session["state"], "running")
+            self.assertEqual(provider.create_count, 2)
+            self.assertEqual(provider.terminated_ids, ["vm-1"])
+            self.assertEqual(session["remote_id"], "vm-2")
             events = store.list_events(session_id=intent.session_id)
-            kinds = [event["kind"] for event in events]
-            self.assertIn("provision_failed", kinds)
-            self.assertIn("shutdown_completed", kinds)
+            retries = [event for event in events if event["kind"] == "launch_retry"]
+            self.assertEqual(len(retries), 1)
+            self.assertEqual(retries[0]["data"]["attempt"], 1)
+            self.assertEqual(retries[0]["data"]["attempt_limit"], 3)
+            self.assertIn("provisioned", [event["kind"] for event in events])
+
+    def test_boot_failures_exhaust_candidate_then_try_next_gpu(self) -> None:
+        class TwoGpuFlakyProvider(FakeProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.create_count = 0
+                self.terminated_ids: list[str] = []
+
+            def capacity(self):
+                return [
+                    CapacityItem(
+                        gpu_model="RTX A4000",
+                        available=True,
+                        availability="1 available",
+                        hourly_rate=0.10,
+                        currency="USD",
+                        provider_model_id="a4000",
+                    ),
+                    CapacityItem(
+                        gpu_model="RTX A6000",
+                        available=True,
+                        availability="1 available",
+                        hourly_rate=0.50,
+                        currency="USD",
+                        provider_model_id="a6000",
+                    ),
+                ]
+
+            def create(self, spec, *, idempotency_key=None):
+                pod = super().create(spec, idempotency_key=idempotency_key)
+                self.create_count += 1
+                pod = replace(
+                    pod,
+                    provider_id=f"vm-{self.create_count}",
+                    state="starting",
+                    raw_status="CREATING",
+                    ssh=None,
+                )
+                self.pods = [pod]
+                self.created[-1] = pod
+                return pod
+
+            def inspect(self, pod_id: str):
+                pod = super().inspect(pod_id)
+                if pod is None:
+                    return None
+                if pod.gpu_model == "RTX A4000":
+                    return replace(
+                        pod, state="failed", raw_status="ERROR", ssh=None
+                    )
+                return replace(
+                    pod, state="running", raw_status="ACTIVE", ssh=None
+                )
+
+            def terminate(self, pod_id: str):
+                self.terminated_ids.append(pod_id)
+                return super().terminate(pod_id)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            provider = TwoGpuFlakyProvider()
+            workload = FakeWorkload()
+            store, kernel = make_kernel(root, provider, workload)
+            intent = launch(kernel)
+            for _ in range(40):
+                kernel.run_once()
+
+            session = store.get_session(intent.session_id)
+            self.assertEqual(session["state"], "running")
+            self.assertEqual(provider.create_count, 4)
+            self.assertEqual(provider.terminated_ids, ["vm-1", "vm-2", "vm-3"])
+            self.assertEqual(session["remote_id"], "vm-4")
+            events = store.list_events(session_id=intent.session_id)
+            retries = [event for event in events if event["kind"] == "launch_retry"]
+            retries.reverse()
+            self.assertEqual(len(retries), 3)
+            self.assertEqual(
+                [event["data"]["attempt"] for event in retries], [1, 2, 3]
+            )
+            self.assertEqual(
+                retries[-1]["detail"],
+                "boot attempts exhausted; trying the next candidate",
+            )
+            command = store.get_latest_command(intent.session_id, "launch")
+            payload = json.loads(command["payload"])
+            self.assertIn(
+                "hyperstack/RTX A4000", payload["exhausted_candidates"]
+            )
+            self.assertEqual(
+                payload["boot_attempts"]["hyperstack/RTX A4000"], 3
+            )
+            self.assertEqual(workload.provisioned, 1)
+
+    def test_boot_attempts_exhausted_fails_session_with_reason(self) -> None:
+        class AlwaysFailProvider(FakeProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.create_count = 0
+                self.terminated_ids: list[str] = []
+
+            def create(self, spec, *, idempotency_key=None):
+                pod = super().create(spec, idempotency_key=idempotency_key)
+                self.create_count += 1
+                pod = replace(
+                    pod,
+                    provider_id=f"vm-{self.create_count}",
+                    state="starting",
+                    raw_status="CREATING",
+                    ssh=None,
+                )
+                self.pods = [pod]
+                self.created[-1] = pod
+                return pod
+
+            def inspect(self, pod_id: str):
+                pod = super().inspect(pod_id)
+                if pod is None:
+                    return None
+                return replace(
+                    pod, state="failed", raw_status="ERROR", ssh=None
+                )
+
+            def terminate(self, pod_id: str):
+                self.terminated_ids.append(pod_id)
+                return super().terminate(pod_id)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            provider = AlwaysFailProvider()
+            workload = FakeWorkload()
+            store, kernel = make_kernel(root, provider, workload)
+            intent = launch(kernel)
+            for _ in range(30):
+                kernel.run_once()
+
+            session = store.get_session(intent.session_id)
+            self.assertEqual(session["state"], "failed")
+            self.assertIsNone(session["remote_id"])
+            self.assertIn("ERROR before SSH became ready", session["failure_reason"])
+            self.assertEqual(provider.create_count, 3)
+            self.assertEqual(provider.terminated_ids, ["vm-1", "vm-2", "vm-3"])
+            self.assertIsNone(store.get_shutdown_for_session(intent.session_id))
+            with store._connect() as connection:
+                row = connection.execute(
+                    "SELECT state FROM reservations WHERE session_id = ?",
+                    (intent.session_id,),
+                ).fetchone()
+            self.assertEqual(row["state"], "released")
 
     def test_stuck_boot_times_out_with_provider_status_and_releases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -28,8 +28,9 @@ client or workload plugin.
   evidence, and absence confirmation.
 - Local lifecycle telemetry with structured, allowlisted data and retention.
 - A bounded boot watchdog: a machine that never publishes SSH, or whose
-  provider reports a terminal state, fails with a recorded reason and is
-  released instead of polling forever.
+  provider reports a terminal state, is released with a recorded reason. A
+  terminal pre-SSH failure is retried on the same candidate up to 3 boots
+  before the cheapest-first plan moves to the next GPU.
 - CLI and bearer-token HTTP API; OpenAPI docs and CORS are opt-in. Bind defaults
   to loopback; any private interface works, and Tailscale is optional.
 - A separate stdio MCP server for AI clients, a thin HTTP client that never
@@ -179,11 +180,15 @@ training job, or any other process is still in use.
   auto-releases through the fail-closed shutdown when renewals stop.
 - A bound machine must become SSH-ready within
   `GPU_LEASE_PROVISION_TIMEOUT_SECONDS` (default 600). If the provider reports
-  `ERROR`, `TERMINATED`, or `STOPPED`, or the deadline passes while the machine
-  is still building, the session records a `failure_reason`, emits
-  `provision_failed`, and requests shutdown. This prevents a provider-side stuck
-  boot from leaving a client waiting in `starting`. Healthy Hyperstack boots
-  have taken up to about six minutes; adjust the timeout for slower providers.
+  `ERROR`, `TERMINATED`, or `STOPPED`, or the resource disappears, the lease
+  releases that machine and retries the same candidate, up to **3 boot
+  attempts**. The pre-create stock retries are separate: a candidate gets its
+  cheapest-first create-retry budget, then up to 3 boots, before it is marked
+  exhausted and the plan moves to the next candidate. A boot that stays
+  `BUILD`/`CREATING` past the deadline fails without a retry. This prevents a
+  provider-side stuck boot from leaving a client waiting in `starting`. Healthy
+  Hyperstack boots have taken up to about six minutes; adjust the timeout for
+  slower providers.
 - Replaying a live launch `intent_id` returns the same session. Replaying a
   consumed intent returns `409`; issue a new one.
 - TTL expiry requests shutdown; the safety gate still applies unless

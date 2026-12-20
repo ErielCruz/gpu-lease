@@ -71,8 +71,11 @@ echo "$STATUS" | jq '.session.state, .ssh, .session.connection'
 ```
 
 A machine that never publishes SSH within `GPU_LEASE_PROVISION_TIMEOUT_SECONDS`
-(default 600) fails with a `failure_reason` naming the provider status and is
-released. Do not wait indefinitely on `starting`.
+(default 600) fails with a `failure_reason` naming the provider status. A
+provider `ERROR`/`TERMINATED`/`STOPPED` before SSH is retried with a fresh
+machine up to 3 times for that GPU, then the next cheapest candidate is tried.
+Do not wait indefinitely on `starting`; watch `launch_retry` events and stop on
+a terminal state.
 
 ## 3. Trust the host key and connect
 

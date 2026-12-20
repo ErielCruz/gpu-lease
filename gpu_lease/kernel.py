@@ -48,6 +48,11 @@ TransportFactory = Callable[[str, Mapping[str, Any], Any], Any]
 # length of the schedule.
 CREATE_RETRY_DELAYS = (20, 30, 35, 45, 60)
 
+# A create can succeed and the provider can still fail the machine before SSH
+# (for example a Hyperstack VM that reaches ERROR during BUILD). Retry the same
+# candidate this many times before marking it exhausted and moving to the next.
+MAX_BOOT_ATTEMPTS = 3
+
 
 class KernelError(RuntimeError):
     pass
@@ -745,7 +750,11 @@ class Kernel:
 
         retries = dict(payload.get("candidate_retries") or {})
         exhausted = set(payload.get("exhausted_candidates") or [])
-        errors: list[str] = []
+        boot_failures = payload.get("boot_failures") or {}
+        errors: list[str] = [
+            f"{key}: {boot_failures.get(key, 'launch attempts exhausted')}"
+            for key in sorted(exhausted)
+        ] if isinstance(boot_failures, dict) else []
         skip_providers: set[str] = set()
         for index, candidate in enumerate(candidates):
             key = f"{candidate.provider_kind}/{candidate.gpu_model}"
@@ -1219,19 +1228,25 @@ class Kernel:
             pod = None
             inspect_error = exc
         if pod is not None and pod.state in {"failed", "terminated", "stopped"}:
+            detail = f"provider resource is {pod.raw_status or pod.state} before SSH became ready"
+            if self._relaunch_after_boot_failure(claim, session, provider, detail):
+                return
             self._fail_provision(
                 claim,
                 session,
-                f"provider resource is {pod.raw_status or pod.state} before SSH became ready",
+                detail,
                 reason="provider_failure",
                 error_type="ProviderState",
             )
             return
         if pod is None and inspect_error is None:
+            detail = "provider resource disappeared before SSH became ready"
+            if self._relaunch_after_boot_failure(claim, session, provider, detail):
+                return
             self._fail_provision(
                 claim,
                 session,
-                "provider resource disappeared before SSH became ready",
+                detail,
                 reason="provider_failure",
                 error_type="ProviderResourceMissing",
             )
@@ -1367,6 +1382,147 @@ class Kernel:
                 ),
             )
 
+    def _relaunch_after_boot_failure(
+        self,
+        claim: CommandClaim,
+        session: Mapping[str, Any],
+        provider: Any,
+        detail: str,
+    ) -> bool:
+        """Replace a machine that failed before SSH, up to MAX_BOOT_ATTEMPTS.
+
+        The failed resource is released first; the same candidate is retried
+        while its boot budget remains, then it is exhausted so the normal
+        cheapest-first launch plan moves to the next candidate.
+        """
+        launch_command = self.store.get_latest_command(session["id"], "launch")
+        if launch_command is None:
+            return False
+        try:
+            payload = json.loads(launch_command["payload"])
+        except (TypeError, ValueError):
+            return False
+        attempt = payload.get("attempt")
+        candidates = payload.get("candidates")
+        if (
+            not isinstance(attempt, dict)
+            or not isinstance(candidates, list)
+            or not candidates
+        ):
+            return False
+        candidate = LaunchCandidate.from_dict(attempt)
+        key = f"{candidate.provider_kind}/{candidate.gpu_model}"
+        boot_attempts = dict(payload.get("boot_attempts") or {})
+        attempted = int(boot_attempts.get(key, 0)) + 1
+        boot_attempts[key] = attempted
+        exhausted = set(payload.get("exhausted_candidates") or [])
+        if attempted >= MAX_BOOT_ATTEMPTS:
+            exhausted.add(key)
+        retries = dict(payload.get("candidate_retries") or {})
+        # The create succeeded, so the pre-create stock budget starts fresh for
+        # this candidate; without this a used-up budget would skip the retry.
+        retries[key] = 0
+        boot_failures = dict(payload.get("boot_failures") or {})
+        boot_failures[key] = detail[:500]
+
+        if not self._discard_unready_resource(provider, session["remote_id"]):
+            return False
+        if not self.store.reset_session_for_relaunch(
+            session["id"], now=self._now()
+        ):
+            return False
+
+        relaunch_payload = dict(payload)
+        for stale in (
+            "attempt",
+            "create_attempted",
+            "create_attempted_at",
+            "reconcile_deadline",
+            "create_definite_failure",
+        ):
+            relaunch_payload.pop(stale, None)
+        relaunch_payload["relaunch"] = True
+        relaunch_payload["candidate_retries"] = retries
+        relaunch_payload["exhausted_candidates"] = sorted(exhausted)
+        relaunch_payload["boot_attempts"] = boot_attempts
+        relaunch_payload["boot_failures"] = boot_failures
+
+        message = f"relaunching after boot failure: {detail}"
+        try:
+            self.store.enqueue_command(
+                session_id=session["id"],
+                kind="launch",
+                payload=relaunch_payload,
+                now=self._now(),
+            )
+        except Exception as exc:  # noqa: BLE001 - never leave an unbound session
+            fallback = f"could not schedule a relaunch: {type(exc).__name__}"
+            self.store.set_session_state(
+                session["id"], "failed", failure_reason=fallback, now=self._now()
+            )
+            self.store.release_reservation(session["id"], now=self._now())
+            try:
+                self.store.finish_command(
+                    claim.command_id,
+                    claim.claim_token,
+                    outcome="failed",
+                    error=fallback,
+                    now=self._now(),
+                )
+            except Exception:  # noqa: BLE001 - terminal state won the race
+                pass
+            return True
+        try:
+            self.store.finish_command(
+                claim.command_id,
+                claim.claim_token,
+                outcome="failed",
+                error=message[:2000],
+                now=self._now(),
+            )
+        except Exception:  # noqa: BLE001 - the relaunch command is already durable
+            pass
+        self._event(
+            session["id"],
+            "launch_retry",
+            "relaunching after an unready boot"
+            if attempted < MAX_BOOT_ATTEMPTS
+            else "boot attempts exhausted; trying the next candidate",
+            phase="launch",
+            outcome="retry",
+            state="reserved",
+            workload=session["workload"],
+            provider=candidate.provider_kind,
+            gpu_model=candidate.gpu_model,
+            attempt=attempted,
+            attempt_limit=MAX_BOOT_ATTEMPTS,
+            error_type="ProviderState",
+        )
+        return True
+
+    def _discard_unready_resource(self, provider: Any, remote_id: str) -> bool:
+        """Delete a machine that never became SSH-ready and confirm absence.
+
+        This is deliberately narrower than the normal shutdown path: the
+        workload never ran, so there is no workspace or safety gate. If any
+        independent storage cannot be confirmed absent, return False and let
+        the normal fail-closed shutdown path take over.
+        """
+        try:
+            for item in provider.list_storage(remote_id):
+                if not getattr(item, "inventory_complete", True):
+                    return False
+                if getattr(item, "deleted_with_pod", False):
+                    continue
+                deletion = provider.delete_storage(item.provider_id)
+                if not deletion.absence_confirmed:
+                    return False
+            deletion = provider.terminate(remote_id)
+            return bool(deletion.absence_confirmed)
+        except Exception:  # noqa: BLE001 - fall back to the shutdown path
+            _logger.exception("could not release the unready resource")
+            return False
+
     def _provision_not_ready(
         self,
         claim: CommandClaim,
@@ -1374,7 +1530,7 @@ class Kernel:
         detail: str,
     ) -> None:
         """Retry a not-yet-ready machine until the bounded boot deadline."""
-        elapsed = _seconds_since(session.get("created_at"), self._now()) or 0
+        elapsed = _seconds_since(claim.created_at, self._now()) or 0
         if elapsed >= self.settings.provision_timeout_seconds:
             self._fail_provision(
                 claim,

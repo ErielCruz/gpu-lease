@@ -83,11 +83,18 @@ the workload safety check. `resolve_create`, `abandon_session`, and
 A session that never becomes SSH-ready is no longer `starting` forever. The
 service inspects the provider state on every provisioning pass:
 
-- `ERROR`, `TERMINATED`, or `STOPPED` fails immediately.
+- `ERROR`, `TERMINATED`, or `STOPPED` releases that machine and relaunches the
+  same candidate, up to **3 boot attempts**. After the third failure the
+  candidate is exhausted and the cheapest-first plan moves to the next GPU.
+  The pre-create stock retries are separate and still happen first.
+- A machine that disappears before SSH is treated the same way.
 - A machine still building after `GPU_LEASE_PROVISION_TIMEOUT_SECONDS` (default
-  600) fails at the deadline.
-- Either way the session records `failure_reason` with the provider status,
-  emits `provision_failed`, and requests shutdown so the resource is released.
+  600) fails at the deadline without a retry.
+- Once the boot budget is exhausted, the session records `failure_reason`,
+  emits `launch_failed`, and releases the reservation; no machine is left
+  behind.
 
 Poll `get_session` and stop when the state is `running`, `needs_attention`,
-`stopping`, or a terminal state. Do not assume a long `starting` means progress.
+`stopping`, or a terminal state. A long `starting` now means a retry is in
+progress, not an indefinite hang; watch `launch_retry` events for attempt
+progress.
