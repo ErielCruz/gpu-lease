@@ -182,6 +182,7 @@ RUNPOD_GPU_IDS = {
     "L4": "NVIDIA L4",
     "RTX 2000 ADA": "NVIDIA RTX 2000 Ada Generation",
     "RTX 4000 ADA": "NVIDIA RTX 4000 Ada Generation",
+    "RTX A6000": "NVIDIA RTX A6000",
 }
 
 # Hyperstack calls its hardware configurations "flavors". Only two on-demand

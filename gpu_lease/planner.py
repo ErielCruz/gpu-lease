@@ -14,7 +14,7 @@ _logger = logging.getLogger(__name__)
 PROVIDER_ORDER = {"openrelay": 0, "runpod": 1, "hyperstack": 2}
 GPU_ORDER = {
     "openrelay": ("L4",),
-    "runpod": ("RTX 2000 ADA", "RTX 4000 ADA", "L4"),
+    "runpod": ("RTX 2000 ADA", "RTX 4000 ADA", "L4", "RTX A6000"),
     "hyperstack": ("RTX A4000", "RTX A6000"),
 }
 
