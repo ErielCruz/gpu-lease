@@ -79,21 +79,24 @@ a terminal state.
 
 ## 3. Trust the host key and connect
 
-The lease publishes the provider-attested host key. Enroll it with the
-published alias and connect with strict checking. The examples use `jq`; use
-your own JSON parser if preferred. The SSH key path below is an example; use
-the key configured for the provider.
+SSH is already provisioned: the service host holds the key pair and its public
+key is imported at the provider, so do not generate or upload one. The lease
+publishes the provider-attested host key and the private key path. Enroll the
+host key with the published alias and connect with strict checking. The
+examples use `jq`; use your own JSON parser if preferred.
 
 ```sh
 ALIAS=$(echo "$STATUS" | jq -r '.ssh.host_key_alias')
 KEY=$(echo "$STATUS" | jq -r '.ssh.host_key')
 printf '%s %s\n' "$ALIAS" "$KEY" >> ~/.ssh/known_hosts
 
+KEY_PATH=$(echo "$STATUS" | jq -r '.ssh.private_key')
 HOST=$(echo "$STATUS" | jq -r '.ssh.host')
 PORT=$(echo "$STATUS" | jq -r '.ssh.port')
 USER=$(echo "$STATUS" | jq -r '.ssh.username')
+test "$KEY_PATH" != "null" || { echo "no SSH key configured; ask the owner"; exit 1; }
 
-ssh -i "$HOME/.ssh/gpu-lease" -p "$PORT" \
+ssh -i "$KEY_PATH" -p "$PORT" \
   -o StrictHostKeyChecking=yes -o HostKeyAlias="$ALIAS" \
   "$USER@$HOST"
 ```

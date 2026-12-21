@@ -48,8 +48,9 @@ def make_kernel(
     *,
     provision_timeout_seconds: int | None = None,
     clock=None,
+    settings: Settings | None = None,
 ):
-    settings = make_settings(root)
+    settings = settings or make_settings(root)
     if provision_timeout_seconds is not None:
         settings = replace(
             settings, provision_timeout_seconds=provision_timeout_seconds
@@ -666,6 +667,7 @@ class KernelTests(unittest.TestCase):
             self.assertEqual(status["ssh"]["username"], "ubuntu")
             self.assertEqual(status["ssh"]["host_key_alias"], "hyperstack-vm-console")
             self.assertTrue(status["ssh"]["host_key"].startswith("ssh-ed25519 "))
+            self.assertIsNone(status["ssh"]["private_key"])
             self.assertIsNotNone(status["session"]["lease_expires_at"])
 
             renewed = kernel.renew(session_id)
@@ -674,6 +676,53 @@ class KernelTests(unittest.TestCase):
             self.assertEqual(
                 kernel.status(session_id)["session"]["lease_expires_at"],
                 renewed["lease_expires_at"],
+            )
+
+    def test_status_publishes_the_configured_private_key_path(self) -> None:
+        from gpu_lease.providers.base import ProviderPod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            provider = FakeProvider()
+            provider.pods = [
+                ProviderPod(
+                    provider_id="vm-console",
+                    name="console-vm",
+                    state="running",
+                    raw_status="ACTIVE",
+                    gpu_model="RTX A4000",
+                    gpu_count=1,
+                    volume_gb=100,
+                    hourly_rate=0.5,
+                    currency="USD",
+                    created_at="2026-12-05T00:00:00+00:00",
+                )
+            ]
+            settings = make_settings(root)
+            settings = replace(
+                settings,
+                providers={
+                    "hyperstack": replace(
+                        settings.providers["hyperstack"],
+                        ssh_private_key="/home/tester/.ssh/gpu-lease",
+                    )
+                },
+            )
+            store, kernel = make_kernel(
+                root, provider, FakeWorkload(), settings=settings
+            )
+            session_id = kernel.adopt(
+                provider_kind="hyperstack",
+                remote_id="vm-console",
+                workload="fake-desktop",
+                purpose="console vm",
+                ttl_minutes=60,
+            )["session_id"]
+            kernel.run_once()
+
+            status = kernel.status(session_id)
+            self.assertEqual(
+                status["ssh"]["private_key"], "/home/tester/.ssh/gpu-lease"
             )
 
     def test_adopt_rejects_a_machine_with_the_wrong_gpu(self) -> None:

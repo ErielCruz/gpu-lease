@@ -3,7 +3,8 @@
 GPU Lease ships a separate local stdio MCP server. It is a client of the HTTP
 API, not a second control plane: it holds only the API URL and bearer token,
 never provider API keys or SSH private keys. It can read capacity and session
-state, launch or adopt a machine, renew the lease, and request release.
+state (including the path of the already-provisioned SSH key), launch or adopt a
+machine, renew the lease, and request release.
 
 The server is optional because it needs the MCP SDK:
 
@@ -77,6 +78,23 @@ Lifecycle:
 `request_shutdown` deletes the machine and inventoried attached storage after
 the workload safety check. `resolve_create`, `abandon_session`, and
 `resolve_cleanup` are recovery actions for uncertain or orphaned resources.
+
+## Reaching the machine
+
+SSH is already set up. The key pair lives on the service host and its public
+key is imported at every provider, so an agent never generates, uploads, or
+registers a key. `get_session` publishes everything needed to connect:
+
+| Field | Meaning |
+| --- | --- |
+| `ssh.private_key` | Path to the private key on the service host, or `null` if none is configured. |
+| `ssh.host`, `ssh.port`, `ssh.username` | Login target. |
+| `ssh.host_key`, `ssh.host_key_alias` | Provider-attested host key to pin before connecting. |
+
+A `null` `ssh.private_key` is a configuration gap to report to the owner, not a
+prompt to create a key. Key material itself is never returned; only the path.
+The agent enrolls `ssh.host_key` under `ssh.host_key_alias` in its own trust
+store and connects with `ssh -i <ssh.private_key>`.
 
 ## Stuck boots
 

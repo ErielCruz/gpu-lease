@@ -74,8 +74,10 @@ After configuring a provider, `gpu-lease check` verifies API access, SSH-key
 registration, image configuration, and current offers without creating
 anything.
 
-Using an already-running deployment? You only need the API URL, bearer token,
-and an SSH key that can reach the leased machine; see the
+Using an already-running deployment? You only need the API URL and bearer
+token. SSH needs no setup: the service host already holds the key pair, its
+public key is imported at the provider, and session facts publish the private
+key path and pinned host key; see the
 [client quickstart](docs/CLIENT-QUICKSTART.md).
 
 The API defaults to `http://127.0.0.1:8090` and requires

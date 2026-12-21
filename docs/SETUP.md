@@ -46,6 +46,11 @@ In the provider console, add the `.pub` contents under SSH keys / key pairs:
 - **Runpod:** add it to the account's SSH public keys.
 - **OpenRelay:** add it and record the key IDs.
 
+This is a one-time owner step. Clients and AI agents never generate, upload, or
+register a key: `GET /v1/sessions/{id}` publishes `ssh.private_key` (the key
+path) and the pinned host key. If a deployment runs the service in a container,
+mount the key at a path the client also sees so the published path is usable.
+
 Use the `.pub` that matches the private-key path in your `.env`; the key
 name/ID identifies that uploaded public key. The provider only needs the public
 key, never the private one. Then put the API key, private-key path, and provider

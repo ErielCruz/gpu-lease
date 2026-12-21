@@ -23,6 +23,14 @@ It launches provider resources, pins SSH host keys, runs base readiness, and own
 the lease window. It does not run your workflow; connect to the returned SSH
 facts and install what you need.
 
+SSH access is already provisioned. The service host holds the key pair and every
+provider already has its public key imported, so never generate, upload, or
+register an SSH key. get_session returns ssh.private_key (the key path on the
+service host) with ssh.host, ssh.port, ssh.username, and the pinned ssh.host_key
+under ssh.host_key_alias; connect with exactly those facts and enroll the pinned
+host key. A null ssh.private_key means no key is configured for that provider:
+report it to the owner instead of creating one.
+
 Use launch_session only when the owner explicitly asked for a machine; it spends
 money. Use renew_session while work is active. request_shutdown deletes the
 provider machine and inventoried attached storage after the workspace safety
@@ -114,7 +122,7 @@ def create_mcp_server(api: GpuLeaseApi | None = None) -> MCPServer:
 
     @tool(read_only=True)
     def get_session(session_id: str) -> str:
-        """Return one session with SSH facts, shutdown state, and recent events."""
+        """Return one session with SSH facts (incl. ssh.private_key), shutdown state, and recent events."""
         return _call(lambda: api.session(session_id))
 
     @tool(read_only=True)

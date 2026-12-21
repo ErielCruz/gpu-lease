@@ -285,8 +285,12 @@ class Kernel:
     def _ssh_facts(self, session: Mapping[str, Any]) -> dict[str, Any] | None:
         """Machine facts the client needs to reach a leased machine.
 
-        The client enrolls the pinned host key in its own trust store and opens
-        its own tunnels and job transports; provider access stays here.
+        ``private_key`` is the path to the key pair the service already uses;
+        its public half is registered with every configured provider, so a
+        client never generates or uploads one. Only the path is published, not
+        key material. The client enrolls the pinned host key in its own trust
+        store and opens its own tunnels and job transports; provider access
+        stays here.
         """
         remote_id = session.get("remote_id")
         if not remote_id:
@@ -305,6 +309,7 @@ class Kernel:
             if connection.port == 22
             else f"[{connection.host}]:{connection.port}"
         )
+        key = self.settings.ssh_key_for(session["provider_kind"])
         return {
             "host": connection.host,
             "port": connection.port,
@@ -312,6 +317,7 @@ class Kernel:
             "ready": connection.ready,
             "host_key_alias": alias,
             "host_key": pinned_host_key(self.settings.ssh_known_hosts, alias),
+            "private_key": str(key) if key else None,
         }
 
     def reconcile(self, session_id: str) -> dict[str, Any]:
