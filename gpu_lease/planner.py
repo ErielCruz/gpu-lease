@@ -7,7 +7,11 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from gpu_lease.models import LaunchCandidate, Workload
-from gpu_lease.providers.base import ProviderError
+from gpu_lease.providers.base import (
+    ProviderError,
+    permitted_gpu_models,
+    provider_enabled,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -61,6 +65,8 @@ def build_offers(
     result = PlannerResult()
 
     for provider_kind, provider in connectors.items():
+        if not provider_enabled(provider_kind):
+            continue
         if allow and provider_kind not in allow:
             continue
         if provider_kind not in workload.supported_providers:
@@ -83,7 +89,11 @@ def build_offers(
             _logger.warning("capacity failed for %s: %s", provider_kind, type(exc).__name__)
             continue
 
-        permitted = workload.gpu_models(provider_kind)
+        policy = {name.upper() for name in permitted_gpu_models(provider_kind)}
+        permitted = tuple(
+            name for name in workload.gpu_models(provider_kind)
+            if name.upper() in policy
+        )
         for item in items:
             if not getattr(item, "available", False):
                 continue

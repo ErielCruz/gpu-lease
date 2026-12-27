@@ -185,11 +185,9 @@ RUNPOD_GPU_IDS = {
     "RTX A6000": "NVIDIA RTX A6000",
 }
 
-# Hyperstack calls its hardware configurations "flavors". Only two on-demand
-# single-GPU models are permitted: the RTX A4000 is the cheap primary and the
-# RTX A6000 is the backup for larger models. "region" is only the preferred
-# region; the adapter discovers any account environment whose region offers
-# the flavor and has stock.
+# Hyperstack calls its hardware configurations "flavors". "region" is only the
+# preferred region; the adapter discovers any account environment whose region
+# offers the flavor and has stock.
 HYPERSTACK_FLAVORS = {
     "RTX A4000": {
         "flavor": "n3-RTX-A4000x1",
@@ -206,16 +204,23 @@ HYPERSTACK_FLAVORS = {
 }
 HYPERSTACK_GPU_IDS = {name: spec["gpu"] for name, spec in HYPERSTACK_FLAVORS.items()}
 
-# LaunchSpec is shared by every adapter; each adapter still enforces its own
-# allowlist in create(). The union only rejects obviously unsupported names.
-ALL_GPU_MODEL_NAMES = tuple(
-    dict.fromkeys((*RUNPOD_GPU_IDS, "L4", *HYPERSTACK_GPU_IDS))
-)
+# Current launch policy: only Hyperstack RTX A4000 is enabled. Other providers
+# and GPU models stay implemented but are not configured, offered, or launched.
+ENABLED_PROVIDERS = ("hyperstack",)
 ALL_GPU_MODEL_IDS = {
-    "openrelay": {"L4": "NVIDIA L4"},
-    "runpod": RUNPOD_GPU_IDS,
-    "hyperstack": HYPERSTACK_GPU_IDS,
+    "hyperstack": {"RTX A4000": HYPERSTACK_GPU_IDS["RTX A4000"]},
 }
+
+# LaunchSpec is shared by every adapter; each adapter still enforces its own
+# allowlist in create(). The union only rejects unsupported names.
+ALL_GPU_MODEL_NAMES = tuple(
+    dict.fromkeys(name for models in ALL_GPU_MODEL_IDS.values() for name in models)
+)
+
+
+def provider_enabled(provider_kind: str) -> bool:
+    """Return whether the current launch policy enables this provider."""
+    return provider_kind in ENABLED_PROVIDERS
 
 
 def permitted_gpu_models(provider_kind: str) -> tuple[str, ...]:

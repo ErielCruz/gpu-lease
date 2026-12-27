@@ -43,6 +43,17 @@ class BindHostTests(unittest.TestCase):
                 {"GPU_LEASE_EVENT_RETENTION_DAYS": "3651"}
             )
 
+    def test_only_hyperstack_is_configured_even_with_other_provider_keys(self) -> None:
+        settings = Settings.from_environment(
+            {
+                "HYPERSTACK_API_KEY": "h",
+                "RUNPOD_API_KEY": "r",
+                "OPENRELAY_API_KEY": "o",
+            }
+        )
+        self.assertEqual(list(settings.providers), ["hyperstack"])
+        self.assertEqual(list(settings.provider_connectors()), ["hyperstack"])
+
     def test_provision_timeout_defaults_and_bounds(self) -> None:
         self.assertEqual(Settings.from_environment({}).provision_timeout_seconds, 600)
         self.assertEqual(

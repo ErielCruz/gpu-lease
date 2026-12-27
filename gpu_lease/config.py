@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Mapping
 
 from gpu_lease.models import ProviderSettings
+from gpu_lease.providers.base import provider_enabled
 from gpu_lease.providers.hyperstack import HyperstackProvider
 from gpu_lease.providers.openrelay import OpenRelayProvider
 from gpu_lease.providers.runpod import RunpodProvider
@@ -82,7 +83,7 @@ class Settings:
         )
 
         providers: dict[str, ProviderSettings] = {}
-        if env.get("OPENRELAY_API_KEY"):
+        if provider_enabled("openrelay") and env.get("OPENRELAY_API_KEY"):
             providers["openrelay"] = ProviderSettings(
                 kind="openrelay",
                 account_ref=env.get("GPU_LEASE_OPENRELAY_ACCOUNT_REF", "default"),
@@ -96,7 +97,7 @@ class Settings:
                     if item.strip()
                 ),
             )
-        if env.get("RUNPOD_API_KEY"):
+        if provider_enabled("runpod") and env.get("RUNPOD_API_KEY"):
             providers["runpod"] = ProviderSettings(
                 kind="runpod",
                 account_ref=env.get("GPU_LEASE_RUNPOD_ACCOUNT_REF", "default"),
@@ -105,7 +106,7 @@ class Settings:
                 api_base_url=env.get("GPU_LEASE_RUNPOD_API_BASE_URL"),
                 ssh_private_key=env.get("GPU_LEASE_RUNPOD_SSH_PRIVATE_KEY"),
             )
-        if env.get("HYPERSTACK_API_KEY"):
+        if provider_enabled("hyperstack") and env.get("HYPERSTACK_API_KEY"):
             providers["hyperstack"] = ProviderSettings(
                 kind="hyperstack",
                 account_ref=env.get("GPU_LEASE_HYPERSTACK_ACCOUNT_REF", "default"),

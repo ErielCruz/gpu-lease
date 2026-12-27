@@ -29,6 +29,7 @@ from gpu_lease.providers.base import (
     SSHConnection,
     StorageResource,
     normalize_gpu_model,
+    permitted_gpu_models,
 )
 
 DEFAULT_BASE_URL = "https://infrahub-api.nexgencloud.com/v1"
@@ -144,7 +145,7 @@ class HyperstackProvider(JsonApiClient):
                 "SSH runs as the image's default user (ubuntu for Ubuntu images), not root.",
                 "VM create has no container-environment injection; provisioning runs over SSH.",
                 "Native jobs that require runuser need a root SSH account and are not supported here.",
-                "RTX A4000 and RTX A6000 are discovered in any account environment whose region offers the flavor and has stock; the configured environment/region are hints only.",
+                "The permitted GPU flavor is discovered in any account environment whose region offers it and has stock; the configured environment/region are hints only.",
             ),
         )
 
@@ -164,7 +165,7 @@ class HyperstackProvider(JsonApiClient):
         ssh_key_ok = False
         candidates: list[tuple[str, str]] = []
         seen: set[str] = set()
-        for display in HYPERSTACK_FLAVORS:
+        for display in permitted_gpu_models(self.kind):
             try:
                 for env in self._candidate_environments(display):
                     name = str(env.get("name") or "")
@@ -481,9 +482,10 @@ class HyperstackProvider(JsonApiClient):
         public_ip = prices.get("PublicIP", 0.0)
         stock = self._stock(region)
         items: list[CapacityItem] = []
+        permitted = permitted_gpu_models(self.kind)
         for flavor in self._flavors(region):
             display = self._display_model(flavor)
-            if display is None:
+            if display is None or display not in permitted:
                 continue
             count = _as_int(flavor.get("gpu_count"))
             if count != 1:
@@ -517,7 +519,8 @@ class HyperstackProvider(JsonApiClient):
         self._stock_cache.clear()
         items: list[CapacityItem] = []
         prices: dict[str, float] | None = None
-        for display, spec in HYPERSTACK_FLAVORS.items():
+        for display in permitted_gpu_models(self.kind):
+            spec = HYPERSTACK_FLAVORS[display]
             try:
                 candidates = self._candidate_environments(display)
             except ProviderError:
@@ -548,8 +551,8 @@ class HyperstackProvider(JsonApiClient):
         spec.validate()
         matched = next(
             (
-                (name, settings)
-                for name, settings in HYPERSTACK_FLAVORS.items()
+                (name, HYPERSTACK_FLAVORS[name])
+                for name in permitted_gpu_models(self.kind)
                 if name.upper() == spec.gpu_model.strip().upper()
             ),
             None,

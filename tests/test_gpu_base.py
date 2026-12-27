@@ -125,9 +125,9 @@ class WorkloadTests(unittest.TestCase):
 
     def test_identity_and_gpu_allowlists(self) -> None:
         self.assertEqual(self.workload.name, "gpu-base")
-        self.assertIn("RTX A4000", self.workload.gpu_models("hyperstack"))
-        self.assertIn("L4", self.workload.gpu_models("runpod"))
-        self.assertEqual(self.workload.gpu_models("openrelay"), ("L4",))
+        self.assertEqual(self.workload.gpu_models("hyperstack"), ("RTX A4000",))
+        self.assertEqual(self.workload.gpu_models("runpod"), ())
+        self.assertEqual(self.workload.gpu_models("openrelay"), ())
 
     def test_volume_policy(self) -> None:
         self.assertEqual(self.workload.normalize_volume("hyperstack", None), 100)

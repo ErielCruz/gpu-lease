@@ -366,7 +366,7 @@ class KernelTests(unittest.TestCase):
                 ).fetchone()
             self.assertEqual(row["state"], "released")
 
-    def test_preferred_candidate_is_retried_before_falling_back(self) -> None:
+    def test_create_retries_the_a4000_until_stock_returns(self) -> None:
         from datetime import datetime, timedelta
 
         from gpu_lease.kernel import CREATE_RETRY_DELAYS
@@ -396,9 +396,10 @@ class KernelTests(unittest.TestCase):
             def create(self, spec, *, idempotency_key=None):
                 if spec.gpu_model == "RTX A4000":
                     self.a4000_attempts += 1
-                    raise ProviderError(
-                        ProviderErrorKind.CAPACITY, "not enough stock", retryable=True
-                    )
+                    if self.a4000_attempts <= 2:
+                        raise ProviderError(
+                            ProviderErrorKind.CAPACITY, "not enough stock", retryable=True
+                        )
                 return super().create(spec, idempotency_key=idempotency_key)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -409,24 +410,78 @@ class KernelTests(unittest.TestCase):
             kernel._now = lambda: clock["now"]  # type: ignore[method-assign]
             intent = launch(kernel)
 
-            # The preferred (cheapest) A4000 is retried, not abandoned on a
-            # transient stock refusal.
             kernel.run_once()
             self.assertEqual(store.get_session(intent.session_id)["state"], "reserved")
+            clock["now"] = (
+                datetime.fromisoformat(clock["now"]) + timedelta(seconds=120)
+            ).isoformat()
+            kernel.run_once()
+            self.assertEqual(store.get_session(intent.session_id)["state"], "reserved")
+            clock["now"] = (
+                datetime.fromisoformat(clock["now"]) + timedelta(seconds=120)
+            ).isoformat()
+            kernel.run_once()
+            self.assertEqual(store.get_session(intent.session_id)["state"], "starting")
 
-            # Let every retry delay elapse; the A4000 is tried, then exhausted,
-            # and only then does the launch fall back to the A6000.
+            self.assertEqual(provider.a4000_attempts, 3)
+            self.assertEqual(provider.created[-1].gpu_model, "RTX A4000")
+            command = store.get_latest_command(intent.session_id, "launch")
+            payload = json.loads(command["payload"])
+            self.assertEqual(
+                [item["gpu_model"] for item in payload["candidates"]], ["RTX A4000"]
+            )
+            self.assertEqual(payload["candidate_retries"]["hyperstack/RTX A4000"], 2)
+
+    def test_create_retry_budget_is_bounded_without_other_gpus(self) -> None:
+        from datetime import datetime, timedelta
+
+        from gpu_lease.kernel import CREATE_RETRY_DELAYS
+        from gpu_lease.providers.base import (
+            CapacityItem,
+            ProviderError,
+            ProviderErrorKind,
+        )
+
+        class TwoGpuProvider(FakeProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.a4000_attempts = 0
+
+            def capacity(self):
+                return [
+                    CapacityItem(
+                        gpu_model="RTX A4000", available=True, availability="1",
+                        hourly_rate=0.15, currency="USD", provider_model_id="a4000",
+                    ),
+                    CapacityItem(
+                        gpu_model="RTX A6000", available=True, availability="1",
+                        hourly_rate=0.50, currency="USD", provider_model_id="a6000",
+                    ),
+                ]
+
+            def create(self, spec, *, idempotency_key=None):
+                if spec.gpu_model == "RTX A4000":
+                    self.a4000_attempts += 1
+                raise ProviderError(
+                    ProviderErrorKind.CAPACITY, "not enough stock", retryable=True
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            provider = TwoGpuProvider()
+            store, kernel = make_kernel(root, provider, FakeWorkload())
+            clock = {"now": "2026-12-07T00:00:00+00:00"}
+            kernel._now = lambda: clock["now"]  # type: ignore[method-assign]
+            intent = launch(kernel)
             for _ in range(len(CREATE_RETRY_DELAYS) + 3):
                 clock["now"] = (
                     datetime.fromisoformat(clock["now"]) + timedelta(seconds=120)
                 ).isoformat()
                 kernel.run_once()
-                if store.get_session(intent.session_id)["state"] == "running":
-                    break
 
             self.assertEqual(provider.a4000_attempts, len(CREATE_RETRY_DELAYS))
-            self.assertEqual(store.get_session(intent.session_id)["state"], "running")
-            self.assertEqual(provider.created[-1].gpu_model, "RTX A6000")
+            self.assertEqual(provider.created, [])
+            self.assertEqual(store.get_session(intent.session_id)["state"], "failed")
 
     def test_replay_of_released_intent_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -761,12 +816,11 @@ class KernelTests(unittest.TestCase):
                     purpose="missing",
                 )
 
-    def test_hyperstack_misconfig_does_not_block_other_providers(self) -> None:
+    def test_disabled_provider_is_not_launched(self) -> None:
+        from gpu_lease.kernel import NoCapacity
+
         class OpenRelayWorkload(FakeWorkload):
             supported_providers = ("openrelay", "hyperstack")
-
-            def image_for(self, provider_kind: str):
-                return "fake-image"
 
         class OpenRelayFake(FakeProvider):
             kind = "openrelay"
@@ -803,16 +857,16 @@ class KernelTests(unittest.TestCase):
                 workloads={"fake-desktop": OpenRelayWorkload()},
                 transport_factory=lambda *_: object(),
             )
-            intent = kernel.launch(
-                LaunchRequest(
-                    workload="fake-desktop",
-                    purpose="openrelay only",
-                    intent_id=str(uuid.uuid4()),
-                    gpu="auto",
-                    providers=("openrelay",),
+            with self.assertRaises(NoCapacity):
+                kernel.launch(
+                    LaunchRequest(
+                        workload="fake-desktop",
+                        purpose="openrelay only",
+                        intent_id=str(uuid.uuid4()),
+                        gpu="auto",
+                        providers=("openrelay",),
+                    )
                 )
-            )
-            self.assertTrue(intent.created)
 
     def test_provider_error_relaunches_the_same_candidate(self) -> None:
         class FlakyBootProvider(FakeProvider):
@@ -873,7 +927,7 @@ class KernelTests(unittest.TestCase):
             self.assertEqual(retries[0]["data"]["attempt_limit"], 3)
             self.assertIn("provisioned", [event["kind"] for event in events])
 
-    def test_boot_failures_exhaust_candidate_then_try_next_gpu(self) -> None:
+    def test_boot_failures_retry_a4000_then_fail_without_fallback(self) -> None:
         class TwoGpuFlakyProvider(FakeProvider):
             def __init__(self) -> None:
                 super().__init__()
@@ -940,10 +994,11 @@ class KernelTests(unittest.TestCase):
                 kernel.run_once()
 
             session = store.get_session(intent.session_id)
-            self.assertEqual(session["state"], "running")
-            self.assertEqual(provider.create_count, 4)
+            self.assertEqual(session["state"], "failed")
+            self.assertEqual(provider.create_count, 3)
             self.assertEqual(provider.terminated_ids, ["vm-1", "vm-2", "vm-3"])
-            self.assertEqual(session["remote_id"], "vm-4")
+            self.assertEqual(provider.created[-1].gpu_model, "RTX A4000")
+            self.assertEqual(workload.provisioned, 0)
             events = store.list_events(session_id=intent.session_id)
             retries = [event for event in events if event["kind"] == "launch_retry"]
             retries.reverse()
@@ -963,7 +1018,6 @@ class KernelTests(unittest.TestCase):
             self.assertEqual(
                 payload["boot_attempts"]["hyperstack/RTX A4000"], 3
             )
-            self.assertEqual(workload.provisioned, 1)
 
     def test_boot_attempts_exhausted_fails_session_with_reason(self) -> None:
         class AlwaysFailProvider(FakeProvider):

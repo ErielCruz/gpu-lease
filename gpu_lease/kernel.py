@@ -26,6 +26,8 @@ from gpu_lease.providers.base import (
     ProviderErrorKind,
     ProviderPod,
     normalize_gpu_model,
+    permitted_gpu_models,
+    provider_enabled,
     provider_gpu_id,
 )
 from gpu_lease.ssh import SSHError, SSHTransport, ensure_host_key, pinned_host_key
@@ -41,16 +43,15 @@ _logger = logging.getLogger(__name__)
 
 TransportFactory = Callable[[str, Mapping[str, Any], Any], Any]
 
-# The cheapest candidate is the preferred GPU (the RTX A4000 on Hyperstack). A
-# transient stock refusal there is retried with these delays before falling back
-# to a pricier GPU, so an intermittent "Not Enough Stock" does not immediately
-# promote the A6000 or L4. The delays are short and bounded; the count is the
-# length of the schedule.
+# The cheapest candidate is the preferred GPU (currently the only offered one,
+# the RTX A4000 on Hyperstack). A transient stock refusal is retried with these
+# delays before the candidate budget is exhausted. The delays are short and
+# bounded; the count is the length of the schedule.
 CREATE_RETRY_DELAYS = (20, 30, 35, 45, 60)
 
 # A create can succeed and the provider can still fail the machine before SSH
 # (for example a Hyperstack VM that reaches ERROR during BUILD). Retry the same
-# candidate this many times before marking it exhausted and moving to the next.
+# candidate this many times before marking it exhausted.
 MAX_BOOT_ATTEMPTS = 3
 
 
@@ -392,6 +393,8 @@ class Kernel:
         provisioning then runs through the normal workload plugin path.
         """
         workload_obj = self._workload(workload)
+        if not provider_enabled(provider_kind):
+            raise KernelError(f"provider is disabled: {provider_kind}")
         provider = self.providers.get(provider_kind)
         if provider is None:
             raise KernelError(f"provider is not configured: {provider_kind}")
@@ -745,13 +748,21 @@ class Kernel:
             self._reconcile_claim(claim, session, payload)
             return
 
-        candidates = [
-            LaunchCandidate.from_dict(item)
-            for item in payload.get("candidates", [])
-            if isinstance(item, dict)
-        ]
+        candidates = []
+        for item in payload.get("candidates", []):
+            if not isinstance(item, dict):
+                continue
+            candidate = LaunchCandidate.from_dict(item)
+            if not provider_enabled(candidate.provider_kind):
+                continue
+            allowed = {
+                name.upper() for name in permitted_gpu_models(candidate.provider_kind)
+            }
+            if candidate.gpu_model.upper() not in allowed:
+                continue
+            candidates.append(candidate)
         if not candidates:
-            self._fail_launch(claim, "launch command has no candidates")
+            self._fail_launch(claim, "launch command has no permitted candidates")
             return
 
         retries = dict(payload.get("candidate_retries") or {})
@@ -768,7 +779,7 @@ class Kernel:
                 continue
             if index == 0 and retries.get(key, 0) >= len(CREATE_RETRY_DELAYS):
                 # The preferred candidate has used its retry budget; stop trying
-                # it and fall through to the next (pricier) candidate.
+                # it and fall through to any remaining candidate.
                 exhausted.add(key)
                 payload["exhausted_candidates"] = sorted(exhausted)
                 self.store.update_command_payload(
@@ -855,8 +866,8 @@ class Kernel:
                     ProviderErrorKind.INVALID_REQUEST,
                 }
                 # Retry the preferred (first, cheapest) candidate a few times
-                # before falling back to a pricier GPU, so a transient stock
-                # refusal does not immediately promote the next GPU.
+                # so a transient stock refusal does not immediately exhaust
+                # the launch plan.
                 if (
                     index == 0
                     and exc.retryable

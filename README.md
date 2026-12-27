@@ -13,11 +13,11 @@ client or workload plugin.
 
 ## Features
 
-- Provider adapters for Hyperstack, Runpod, and OpenRelay; configure only the
-  providers you use. Offers are filtered, sorted cheapest-first. Supported
-  models: Hyperstack RTX A4000/A6000 (discovered in any account environment
-  whose region offers the flavor with stock), Runpod RTX 2000 Ada/RTX 4000
-  Ada/L4, OpenRelay L4; `gpu-lease capacity` shows current stock and prices.
+- Current launch policy enables only **Hyperstack RTX A4000** (discovered in
+  any account environment whose region offers the flavor with stock). Runpod
+  and OpenRelay adapters remain in the codebase but are disabled: their keys
+  are ignored and they are not offered or launched. `gpu-lease capacity` shows
+  current stock and price.
 - Session reservation, configurable concurrency cap, idempotent launch intents,
   adoption of operator-created resources, and create reconciliation.
 - SSH host-key enrollment and pinning; generic machine readiness through the
@@ -185,9 +185,8 @@ training job, or any other process is still in use.
   `GPU_LEASE_PROVISION_TIMEOUT_SECONDS` (default 600). If the provider reports
   `ERROR`, `TERMINATED`, or `STOPPED`, or the resource disappears, the lease
   releases that machine and retries the same candidate, up to **3 boot
-  attempts**. The pre-create stock retries are separate: a candidate gets its
-  cheapest-first create-retry budget, then up to 3 boots, before it is marked
-  exhausted and the plan moves to the next candidate. A boot that stays
+  attempts**. The pre-create stock retries are separate: the RTX A4000 gets its
+  create-retry budget, then up to 3 boots, before the launch fails. A boot that stays
   `BUILD`/`CREATING` past the deadline fails without a retry. This prevents a
   provider-side stuck boot from leaving a client waiting in `starting`. Healthy
   Hyperstack boots have taken up to about six minutes; adjust the timeout for

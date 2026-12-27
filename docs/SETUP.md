@@ -138,11 +138,10 @@ keys.
 
 1. Activate billing and add credit; create an API key in the console. See the
    [Hyperstack quickstart](https://docs.hyperstack.cloud/docs/api-reference/quickstart/).
-2. Create at least one environment in any region where RTX A4000 or RTX A6000
-   is offered (for example NORWAY-1 or CANADA-1). The adapter discovers every
-   account environment whose region lists the requested flavor and prefers one
-   with current stock; the configured environment/region are hints only, and
-   other GPUs are not supported. Import the contents of `~/.ssh/gpu-lease.pub`
+2. Create at least one environment in any region where RTX A4000 is offered
+   (for example NORWAY-1). The adapter discovers every account environment
+   whose region lists the A4000 flavor and prefers one with current stock; the
+   configured environment/region are hints only, and other GPUs are disabled. Import the contents of `~/.ssh/gpu-lease.pub`
    as a keypair under the same name in **every** environment that may launch a
    VM; record the name. [Keys are scoped to an environment](https://docs.hyperstack.cloud/docs/network/ssh/).
 3. Set `HYPERSTACK_API_KEY`, `GPU_LEASE_HYPERSTACK_ENVIRONMENT`,
@@ -162,7 +161,7 @@ keys.
    logs. If keys can be environment-scoped, scope to the environment(s) you
    configure.
 
-### Runpod
+### Runpod (temporarily disabled)
 
 1. Activate billing and create an API key with access to the account, GPU
    catalog, pods and storage operations used by this service.
@@ -181,7 +180,7 @@ keys.
    Serverless endpoints for attachment checks. No registry, template, or user
    management is needed.
 
-### OpenRelay
+### OpenRelay (temporarily disabled)
 
 1. Activate billing, create an API key, and add `~/.ssh/gpu-lease.pub` to the
    account. Record the SSH key IDs.
@@ -222,7 +221,7 @@ For a real billable test, while the service is running:
 .venv/bin/gpu-lease shutdown SESSION_ID
 ```
 
-Replace `SESSION_ID` with the returned ID and use `runpod` if testing Runpod.
+Replace `SESSION_ID` with the returned ID.
 Poll status until running, then after shutdown until deletion is confirmed.
 Investigate blocked inventory or cleanup in status and the provider console;
 TTL shutdown can also wait for the workspace safety gate. Confirm all provider
