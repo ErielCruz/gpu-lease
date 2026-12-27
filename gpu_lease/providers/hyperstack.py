@@ -120,6 +120,8 @@ class HyperstackProvider(JsonApiClient):
             self.ssh_cidr = str(ssh_network)
         self.image = (image or DEFAULT_IMAGE).strip()
         self._environment_cache: list[dict[str, Any]] | None = None
+        self._flavors_cache: dict[str, list[dict[str, Any]]] = {}
+        self._stock_cache: dict[str, dict[str, int]] = {}
 
     def _auth_headers(self) -> dict[str, str]:
         # Hyperstack uses the raw key in an ``api_key`` header, not a Bearer token.
@@ -142,7 +144,7 @@ class HyperstackProvider(JsonApiClient):
                 "SSH runs as the image's default user (ubuntu for Ubuntu images), not root.",
                 "VM create has no container-environment injection; provisioning runs over SSH.",
                 "Native jobs that require runuser need a root SSH account and are not supported here.",
-                "RTX A4000 is in NORWAY-1; RTX A6000 is the CANADA-1 fallback. Both have intermittent stock.",
+                "RTX A4000 and RTX A6000 are discovered in any account environment whose region offers the flavor and has stock; the configured environment/region are hints only.",
             ),
         )
 
@@ -160,28 +162,54 @@ class HyperstackProvider(JsonApiClient):
 
         image_ok: bool | None = None
         ssh_key_ok = False
-        environment = None
-        try:
-            environment = self._environment(
-                self.environment, self.region, required=False
-            )
-        except ProviderError as exc:
-            notes.append(f"environment: {exc}")
-        env_name = str((environment or {}).get("name") or self.environment or "")
-        env_region = str((environment or {}).get("region") or self.region or "")
-        if not env_name:
-            notes.append("environment: no Hyperstack environment configured")
+        candidates: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for display in HYPERSTACK_FLAVORS:
+            try:
+                for env in self._candidate_environments(display):
+                    name = str(env.get("name") or "")
+                    if name and name not in seen:
+                        seen.add(name)
+                        candidates.append((name, str(env.get("region") or "").upper()))
+            except ProviderError as exc:
+                notes.append(f"environment: {exc}")
+        if not candidates and self.environment:
+            try:
+                environment = self._environment(
+                    self.environment, self.region, required=False
+                )
+            except ProviderError as exc:
+                notes.append(f"environment: {exc}")
+                environment = None
+            if environment is not None:
+                candidates.append(
+                    (
+                        str(environment.get("name") or self.environment),
+                        str(environment.get("region") or self.region).upper(),
+                    )
+                )
+        if not candidates:
+            notes.append("environment: no Hyperstack environment offers a permitted GPU")
         else:
-            try:
-                self._ensure_ssh_key(env_name)
-                ssh_key_ok = True
-            except ProviderError as exc:
-                notes.append(f"SSH key: {exc}")
-            try:
-                self._ensure_image(env_region)
-                image_ok = True
-            except ProviderError as exc:
-                notes.append(f"image: {exc}")
+            key_problem: ProviderError | None = None
+            image_problem: ProviderError | None = None
+            for env_name, env_region in candidates:
+                try:
+                    self._ensure_ssh_key(env_name)
+                    ssh_key_ok = True
+                except ProviderError as exc:
+                    key_problem = key_problem or exc
+                try:
+                    self._ensure_image(env_region)
+                    image_ok = True
+                except ProviderError as exc:
+                    image_problem = image_problem or exc
+                if ssh_key_ok and image_ok:
+                    break
+            if not ssh_key_ok and key_problem is not None:
+                notes.append(f"SSH key: {key_problem}")
+            if image_ok is not True and image_problem is not None:
+                notes.append(f"image: {image_problem}")
         if not self.ssh_cidr:
             notes.append("SSH CIDR: GPU_LEASE_HYPERSTACK_SSH_CIDR is not configured")
         if image and self.image and image != self.image:
@@ -242,21 +270,58 @@ class HyperstackProvider(JsonApiClient):
             )
         return None
 
+    def _candidate_environments(self, display: str) -> list[dict[str, Any]]:
+        """Return account environments whose region offers this GPU, best first.
+
+        Hyperstack places GPU models in specific regions and stock moves around, so the
+        configured environment/region and fallback are hints only: any environment in the
+        account whose region offers the flavor is eligible. In-stock regions come first,
+        then the configured/fallback environments and the flavor's preferred region.
+        """
+        spec = HYPERSTACK_FLAVORS[display]
+        flavor_name = spec["flavor"]
+        preferred_region = str(spec.get("region") or "").upper()
+        candidates: list[tuple[int, int, int, int, dict[str, Any]]] = []
+        seen: set[str] = set()
+        for env in self._environments():
+            name = str(env.get("name") or "")
+            if not name or name in seen:
+                continue
+            region = str(env.get("region") or "").upper()
+            if not region:
+                continue
+            try:
+                flavors = self._flavors(region)
+            except ProviderError:
+                continue
+            if not any(flavor.get("name") == flavor_name for flavor in flavors):
+                continue
+            seen.add(name)
+            try:
+                count = _as_int(self._stock(region).get(spec["pricebook"]))
+            except ProviderError:
+                count = None
+            in_stock = 0 if (count is None or count > 0) else 1
+            is_configured = 0 if name == self.environment else 1
+            is_fallback = 0 if name == self.fallback_environment else 1
+            is_preferred = 0 if region == preferred_region else 1
+            candidates.append((in_stock, is_configured, is_fallback, is_preferred, env))
+        candidates.sort(key=lambda entry: entry[:4])
+        return [entry[4] for entry in candidates]
+
     def _environment_for_model(
         self, display: str, *, required: bool = True
     ) -> dict[str, Any] | None:
-        spec = HYPERSTACK_FLAVORS[display]
-        target_region = spec["region"].upper()
-        if target_region == self.region:
-            return self._environment(self.environment, self.region, required=required)
-        if target_region == self.fallback_region:
-            return self._environment(
-                self.fallback_environment, self.fallback_region, required=required
+        candidates = self._candidate_environments(display)
+        if candidates:
+            return candidates[0]
+        if required:
+            raise ProviderError(
+                ProviderErrorKind.INVALID_REQUEST,
+                f"no Hyperstack environment in the account offers the {display} flavor "
+                f"{HYPERSTACK_FLAVORS[display]['flavor']}",
             )
-        raise ProviderError(
-            ProviderErrorKind.INVALID_REQUEST,
-            "the requested Hyperstack GPU is not assigned to a configured region",
-        )
+        return None
 
     def _pricebook(self) -> dict[str, float]:
         payload = self.request_json("GET", "/pricebook")
@@ -274,6 +339,10 @@ class HyperstackProvider(JsonApiClient):
         return result
 
     def _flavors(self, region: str) -> list[dict[str, Any]]:
+        cache_key = region.upper()
+        cached = self._flavors_cache.get(cache_key)
+        if cached is not None:
+            return cached
         payload = self.request_json(
             "GET", "/core/flavors", query={"region": region} if region else None
         )
@@ -291,6 +360,7 @@ class HyperstackProvider(JsonApiClient):
             for flavor in group["flavors"]:
                 if isinstance(flavor, dict):
                     result.append(flavor)
+        self._flavors_cache[cache_key] = result
         return result
 
     def _flavor_disk(self, region: str, flavor_name: str) -> int | None:
@@ -377,6 +447,10 @@ class HyperstackProvider(JsonApiClient):
         )
 
     def _stock(self, region: str) -> dict[str, int]:
+        cache_key = region.upper()
+        cached = self._stock_cache.get(cache_key)
+        if cached is not None:
+            return cached
         payload = self.request_json("GET", "/core/stocks")
         stocks = payload.get("stocks") if isinstance(payload, dict) else None
         if not isinstance(stocks, list):
@@ -396,6 +470,7 @@ class HyperstackProvider(JsonApiClient):
                 count = _as_int(configurations.get("1x"))
                 if count is not None:
                     result[model["model"]] = count
+            self._stock_cache[cache_key] = result
             return result
         return {}
 
@@ -439,22 +514,34 @@ class HyperstackProvider(JsonApiClient):
     # ------------------------------------------------------------------ contract
 
     def capacity(self) -> list[CapacityItem]:
+        self._stock_cache.clear()
         items: list[CapacityItem] = []
         prices: dict[str, float] | None = None
-        regions: list[str] = []
-        for display in HYPERSTACK_FLAVORS:
+        for display, spec in HYPERSTACK_FLAVORS.items():
             try:
-                environment = self._environment_for_model(display, required=False)
+                candidates = self._candidate_environments(display)
             except ProviderError:
                 continue
-            if environment is None:
-                continue
-            region = str(environment.get("region") or HYPERSTACK_FLAVORS[display]["region"]).upper()
-            if region in regions:
-                continue
-            regions.append(region)
-            region_items, prices = self._capacity(region, prices=prices)
-            items.extend(region_items)
+            fallback_item: CapacityItem | None = None
+            for environment in candidates:
+                region = str(environment.get("region") or spec.get("region") or "").upper()
+                try:
+                    region_items, prices = self._capacity(region, prices=prices)
+                except ProviderError:
+                    continue
+                item = next(
+                    (i for i in region_items if i.provider_model_id == spec["flavor"]),
+                    None,
+                )
+                if item is None:
+                    continue
+                if item.available is True:
+                    fallback_item = item
+                    break
+                if fallback_item is None:
+                    fallback_item = item
+            if fallback_item is not None:
+                items.append(fallback_item)
         return items
 
     def create(self, spec: LaunchSpec, *, idempotency_key: str | None = None) -> ProviderPod:
@@ -475,42 +562,69 @@ class HyperstackProvider(JsonApiClient):
                 ProviderErrorKind.INVALID_REQUEST,
                 "configure GPU_LEASE_HYPERSTACK_SSH_CIDR before launching",
             )
-        environment = self._environment_for_model(display)
-        region = str(environment.get("region") or flavor_spec["region"]).upper()
-        key_name = self._ensure_ssh_key(str(environment.get("name") or self.environment))
-        self._ensure_image(region)
-        items, prices = self._capacity(region)
-        disk = self._flavor_disk(region, flavor_spec["flavor"])
-        if disk is not None and disk > 0 and spec.volume_gb != disk:
-            raise ProviderError(
-                ProviderErrorKind.INVALID_REQUEST,
-                f"the Hyperstack flavor {flavor_spec['flavor']} includes a {disk} GB "
-                f"root disk; the requested volume of {spec.volume_gb} GB does not "
-                f"match it and would never validate after launch",
-            )
-        capacity = next(
-            (item for item in items if item.provider_model_id == flavor_spec["flavor"]),
-            None,
-        )
-        if capacity is None:
+        candidates = self._candidate_environments(display)
+        if not candidates:
             raise ProviderError(
                 ProviderErrorKind.CAPACITY,
-                "Hyperstack does not report the requested GPU flavor in this region",
+                f"no Hyperstack environment in the account offers the {display} flavor "
+                f"{flavor_spec['flavor']}",
             )
-        if capacity.available is False:
-            raise ProviderError(
+        self._stock_cache.clear()
+        selected: tuple[str, str, str, CapacityItem] | None = None
+        first_problem: ProviderError | None = None
+        for environment in candidates:
+            env_name = str(environment.get("name") or self.environment)
+            region = str(environment.get("region") or flavor_spec["region"]).upper()
+            try:
+                key_name = self._ensure_ssh_key(env_name)
+                self._ensure_image(region)
+                items, prices = self._capacity(region)
+            except ProviderError as exc:
+                first_problem = first_problem or exc
+                continue
+            capacity = next(
+                (item for item in items if item.provider_model_id == flavor_spec["flavor"]),
+                None,
+            )
+            if capacity is None:
+                first_problem = first_problem or ProviderError(
+                    ProviderErrorKind.CAPACITY,
+                    "Hyperstack does not report the requested GPU flavor in this region",
+                )
+                continue
+            if capacity.available is False:
+                first_problem = first_problem or ProviderError(
+                    ProviderErrorKind.CAPACITY,
+                    "Hyperstack reports no current stock for the requested GPU",
+                    retryable=True,
+                )
+                continue
+            if capacity.available is None:
+                first_problem = first_problem or ProviderError(
+                    ProviderErrorKind.UNKNOWN,
+                    "Hyperstack GPU stock is unknown; refusing launch",
+                )
+                continue
+            disk = self._flavor_disk(region, flavor_spec["flavor"])
+            if disk is not None and disk > 0 and spec.volume_gb != disk:
+                raise ProviderError(
+                    ProviderErrorKind.INVALID_REQUEST,
+                    f"the Hyperstack flavor {flavor_spec['flavor']} includes a {disk} GB "
+                    f"root disk; the requested volume of {spec.volume_gb} GB does not "
+                    f"match it and would never validate after launch",
+                )
+            selected = (env_name, region, key_name, capacity)
+            break
+        if selected is None:
+            raise first_problem or ProviderError(
                 ProviderErrorKind.CAPACITY,
                 "Hyperstack reports no current stock for the requested GPU",
                 retryable=True,
             )
-        if capacity.available is None:
-            raise ProviderError(
-                ProviderErrorKind.UNKNOWN,
-                "Hyperstack GPU stock is unknown; refusing launch",
-            )
+        env_name, region, key_name, capacity = selected
         request: dict[str, Any] = {
             "name": spec.marked_name(50),
-            "environment_name": str(environment.get("name") or self.environment),
+            "environment_name": env_name,
             "image_name": self.image,
             "flavor_name": flavor_spec["flavor"],
             "key_name": key_name,
@@ -574,7 +688,7 @@ class HyperstackProvider(JsonApiClient):
         return self._pod(instances[0], hourly_rate=rate)
 
     def list_pods(self) -> list[ProviderPod]:
-        _, prices = self._capacity(self.region)
+        prices = self._pricebook()
         public_ip = prices.get("PublicIP", 0.0)
         result: list[ProviderPod] = []
         for page in range(1, 1001):
@@ -670,6 +784,12 @@ class HyperstackProvider(JsonApiClient):
                         if key:
                             return key
                         detail = "the console host-key block has no ed25519 key"
+                    elif isinstance(logs, str) and logs.strip():
+                        detail = (
+                            "the console logs contain no host-key block; an "
+                            "operator-created VM without cloud-init, or whose early "
+                            "console output has scrolled out, cannot be pinned"
+                        )
                     else:
                         detail = "the host key has not reached the console yet"
             except ProviderError as exc:
@@ -686,7 +806,7 @@ class HyperstackProvider(JsonApiClient):
             time.sleep(3)
         raise ProviderError(
             ProviderErrorKind.TRANSIENT,
-            f"the VM host key is not available yet ({detail})",
+            f"the VM host key is not available yet from the serial console ({detail})",
             retryable=True,
         )
 

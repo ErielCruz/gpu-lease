@@ -79,6 +79,13 @@ Lifecycle:
 the workload safety check. `resolve_create`, `abandon_session`, and
 `resolve_cleanup` are recovery actions for uncertain or orphaned resources.
 
+`adopt_session` requires the machine to publish its SSH host key through the
+provider's authenticated channel. A Hyperstack console VM only qualifies when
+its serial console contains the cloud-init host-key block (`BEGIN SSH HOST KEY
+KEYS` or the GPU Lease marker); a VM booted without cloud-init, or whose boot
+logs have scrolled out of the retained console buffer, cannot be pinned and
+will fail provisioning with a host-key error.
+
 ## Reaching the machine
 
 SSH is already set up. The key pair lives on the service host and its public

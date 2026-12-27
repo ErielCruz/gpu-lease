@@ -139,5 +139,122 @@ class HyperstackCreateTests(unittest.TestCase):
         self.assertEqual(transport.calls, [])
 
 
+class CrossRegionTransport(FakeTransport):
+    """Account configured for CANADA-1 while the A4000 flavor lives in NORWAY-1."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        a6000 = {
+            "name": "n3-RTX-A6000x1",
+            "gpu": "RTX-A6000",
+            "gpu_count": 1,
+            "disk": 100,
+        }
+        a4000 = self.responses[("GET", "/core/flavors")]["data"][0]["flavors"][0]
+        self.responses[("GET", "/core/environments")] = {
+            "environments": [
+                {"name": "env-canada", "region": "CANADA-1"},
+                {"name": "env-norway", "region": "NORWAY-1"},
+            ]
+        }
+        self.responses[("GET", "/core/keypairs")] = {
+            "keypairs": [
+                {"name": "gpu-lease", "environment": {"name": "env-canada"}},
+                {"name": "gpu-lease", "environment": {"name": "env-norway"}},
+            ]
+        }
+        self.responses[("GET", "/core/stocks")] = {
+            "stocks": [
+                {"region": "CANADA-1", "models": []},
+                {
+                    "region": "NORWAY-1",
+                    "models": [{"model": "RTX-A4000", "configurations": {"1x": 2}}],
+                },
+            ]
+        }
+        self.responses[("GET", "/core/flavors")] = {"data": [{"flavors": [a4000]}]}
+
+        def request(method, url, *, headers, body, timeout):
+            from urllib.parse import urlsplit
+
+            parts = urlsplit(url)
+            path = parts.path.removeprefix("/v1")
+            self.calls.append((method.upper(), path))
+            if (method.upper(), path) == ("GET", "/core/flavors"):
+                return HttpResponse(
+                    200,
+                    {},
+                    json.dumps({"data": [{"flavors": [a4000, a6000]}]}).encode(),
+                )
+            payload = self.responses.get((method.upper(), path))
+            if payload is None:
+                return HttpResponse(404, {}, b"{}")
+            if (method.upper(), path) == ("POST", "/core/virtual-machines"):
+                self.last_body = body
+            return HttpResponse(200, {}, json.dumps(payload).encode("utf-8"))
+
+        self.request = request
+
+
+class HyperstackCrossRegionTests(unittest.TestCase):
+    def test_a4000_is_discovered_outside_the_configured_region(self) -> None:
+        transport = CrossRegionTransport()
+        provider = HyperstackProvider(
+            api_key="test-key",
+            environment="env-canada",
+            region="CANADA-1",
+            fallback_environment="env-canada",
+            fallback_region="CANADA-1",
+            ssh_key_name="gpu-lease",
+            ssh_cidr="203.0.113.10/32",
+            image="test-image",
+            transport=transport,
+        )
+        offers = {item.gpu_model: item for item in provider.capacity()}
+        self.assertTrue(offers["RTX A4000"].available)
+        self.assertIn("NORWAY-1", [
+            env["region"] for env in provider._candidate_environments("RTX A4000")
+        ])
+        pod = provider.create(spec(volume_gb=100))
+        self.assertEqual(pod.provider_id, "42")
+        sent = json.loads(transport.last_body)
+        self.assertEqual(sent["environment_name"], "env-norway")
+
+    def test_stock_is_refreshed_between_capacity_and_create(self) -> None:
+        transport = CrossRegionTransport()
+        provider = HyperstackProvider(
+            api_key="test-key",
+            environment="env-canada",
+            region="CANADA-1",
+            fallback_environment="env-canada",
+            fallback_region="CANADA-1",
+            ssh_key_name="gpu-lease",
+            ssh_cidr="203.0.113.10/32",
+            image="test-image",
+            transport=transport,
+        )
+        offers = {item.gpu_model: item for item in provider.capacity()}
+        self.assertTrue(offers["RTX A4000"].available)
+        transport.responses[("GET", "/core/stocks")] = {
+            "stocks": [
+                {
+                    "region": "CANADA-1",
+                    "models": [
+                        {"model": "RTX-A4000", "configurations": {"1x": 1}}
+                    ],
+                },
+                {
+                    "region": "NORWAY-1",
+                    "models": [
+                        {"model": "RTX-A4000", "configurations": {"1x": 0}}
+                    ],
+                },
+            ]
+        }
+        provider.create(spec(volume_gb=100))
+        sent = json.loads(transport.last_body)
+        self.assertEqual(sent["environment_name"], "env-canada")
+
+
 if __name__ == "__main__":
     unittest.main()

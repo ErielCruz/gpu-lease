@@ -138,21 +138,25 @@ keys.
 
 1. Activate billing and add credit; create an API key in the console. See the
    [Hyperstack quickstart](https://docs.hyperstack.cloud/docs/api-reference/quickstart/).
-2. Create an environment in NORWAY-1 for RTX A4000 and, optionally, one in CANADA-1 for RTX A6000. The current adapter maps those two models to those regions; arbitrary regions and GPUs are not supported. Import the contents of
-   `~/.ssh/gpu-lease.pub` as a keypair in that environment; record its name.
-   If using a fallback environment, import the same public key there under the
-   same name. [Keys are scoped to an environment](https://docs.hyperstack.cloud/docs/network/ssh/).
+2. Create at least one environment in any region where RTX A4000 or RTX A6000
+   is offered (for example NORWAY-1 or CANADA-1). The adapter discovers every
+   account environment whose region lists the requested flavor and prefers one
+   with current stock; the configured environment/region are hints only, and
+   other GPUs are not supported. Import the contents of `~/.ssh/gpu-lease.pub`
+   as a keypair under the same name in **every** environment that may launch a
+   VM; record the name. [Keys are scoped to an environment](https://docs.hyperstack.cloud/docs/network/ssh/).
 3. Set `HYPERSTACK_API_KEY`, `GPU_LEASE_HYPERSTACK_ENVIRONMENT`,
    `GPU_LEASE_HYPERSTACK_REGION`, `GPU_LEASE_HYPERSTACK_SSH_KEY_NAME`, and
    `GPU_LEASE_HYPERSTACK_SSH_PRIVATE_KEY` in `.env`. Set
    `GPU_LEASE_HYPERSTACK_SSH_CIDR` to the public IPv4 address from which this
    service connects, followed by `/32` (or an authorized CIDR no broader than
    `/24`). Replace the example address. Ensure it remains current.
-4. Configure the fallback environment and region only if you have prepared
-   them; otherwise clear both fallback values. For `gpu-base`, the workload
-   defaults to `Ubuntu Server 24.04 LTS R570 CUDA 12.8`; override with
-   `GPU_LEASE_BASE_HYPERSTACK_IMAGE` if needed. Image availability and GPU
-   capacity vary by region.
+4. The fallback environment and region are optional hints and are only tried
+   as preferences; the account scan covers all environments. For `gpu-base`,
+   the workload defaults to `Ubuntu Server 24.04 LTS R570 CUDA 12.8`; override
+   with `GPU_LEASE_BASE_HYPERSTACK_IMAGE` if needed. The image must exist in the
+   selected environment's region; image availability and GPU capacity vary by
+   region.
 5. Minimum API capabilities: read environments, flavors, images, keypairs,
    stocks, and pricebook; create, read, and delete virtual machines; read VM
    logs. If keys can be environment-scoped, scope to the environment(s) you

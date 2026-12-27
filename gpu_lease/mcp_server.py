@@ -175,7 +175,11 @@ def create_mcp_server(api: GpuLeaseApi | None = None) -> MCPServer:
         volume_gb: int | None = None,
         ttl_minutes: int | None = None,
     ) -> str:
-        """Bind an operator-created provider resource (for example a console VM)."""
+        """Bind an operator-created provider resource (for example a console VM).
+
+        The machine must expose its SSH host key through the provider's
+        authenticated channel (for Hyperstack, cloud-init on the serial console).
+        """
         return _call(
             lambda: api.adopt(
                 provider_kind=provider_kind,

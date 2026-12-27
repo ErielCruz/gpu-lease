@@ -187,8 +187,9 @@ RUNPOD_GPU_IDS = {
 
 # Hyperstack calls its hardware configurations "flavors". Only two on-demand
 # single-GPU models are permitted: the RTX A4000 is the cheap primary and the
-# RTX A6000 is the backup for larger models. They live in different regions, so
-# the adapter maps each model to its configured environment.
+# RTX A6000 is the backup for larger models. "region" is only the preferred
+# region; the adapter discovers any account environment whose region offers
+# the flavor and has stock.
 HYPERSTACK_FLAVORS = {
     "RTX A4000": {
         "flavor": "n3-RTX-A4000x1",

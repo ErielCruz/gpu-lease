@@ -15,8 +15,9 @@ client or workload plugin.
 
 - Provider adapters for Hyperstack, Runpod, and OpenRelay; configure only the
   providers you use. Offers are filtered, sorted cheapest-first. Supported
-  models: Hyperstack RTX A4000/A6000, Runpod RTX 2000 Ada/RTX 4000 Ada/L4,
-  OpenRelay L4; `gpu-lease capacity` shows current stock and prices.
+  models: Hyperstack RTX A4000/A6000 (discovered in any account environment
+  whose region offers the flavor with stock), Runpod RTX 2000 Ada/RTX 4000
+  Ada/L4, OpenRelay L4; `gpu-lease capacity` shows current stock and prices.
 - Session reservation, configurable concurrency cap, idempotent launch intents,
   adoption of operator-created resources, and create reconciliation.
 - SSH host-key enrollment and pinning; generic machine readiness through the
